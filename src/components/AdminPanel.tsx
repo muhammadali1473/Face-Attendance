@@ -26,7 +26,31 @@ export default function AdminPanel({ courses, users }: { courses: AdminCourse[];
   const [slotMinutes, setSlotMinutes] = useState('60')
   const teachers = users.filter((u) => u.role === 'teacher' || u.role === 'admin')
   const students = users.filter((u) => u.role === 'student')
+  // One block per subject: courses with the same name sit together, theory on the left and labs on the right.
+  const subjectOf = (n: string) => n.replace(/\s*\(theory\)\s*/i, ' ').replace(/\s+lab\s*$/i, '').replace(/\s+/g, ' ').trim()
+  const groups = Object.values(
+    courses.reduce<Record<string, { key: string; title: string; theory: AdminCourse[]; labs: AdminCourse[] }>>((acc, c) => {
+      const title = subjectOf(c.name)
+      const g = (acc[title.toLowerCase()] ??= { key: title.toLowerCase(), title, theory: [], labs: [] })
+      ;(c.kind === 'lab' ? g.labs : g.theory).push(c)
+      return acc
+    }, {}),
+  ).sort((a, b) => a.title.localeCompare(b.title))
   const nameOf = (id: string) => users.find((u) => u.id === id)?.name ?? 'Unknown'
+  // Matches what was typed to one teacher: exact name first, then a name that contains the text (only if it is unique).
+  // A name that matches nobody is a new teacher, so it is added by name; a short text that fits several people is asked again.
+  async function resolveTeacher(text: string): Promise<string | null> {
+    const q = text.trim().toLowerCase()
+    const exact = teachers.filter((t) => t.name.toLowerCase() === q)
+    if (exact.length === 1) return exact[0].id
+    const part = teachers.filter((t) => t.name.toLowerCase().includes(q))
+    if (part.length === 1) return part[0].id
+    if (part.length > 1) { setError(`More than one teacher matches "${text.trim()}". Type the full name.`); return null }
+    const res = await fetch('/api/admin/teacher', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ fullName: text }) })
+    const body = await res.json().catch(() => ({}))
+    if (!res.ok) { setError(body.error ?? 'Could not add the teacher'); return null }
+    return body.id as string
+  }
 
   async function run(action: PromiseLike<{ error: { message: string } | null }>) {
     setError(null)
@@ -44,34 +68,46 @@ export default function AdminPanel({ courses, users }: { courses: AdminCourse[];
 
   return (
     <div className="space-y-8">
+      <datalist id="teacher-names">{teachers.map((t) => <option key={t.id} value={t.name} />)}</datalist>
       {error && <p role="alert" className="rounded-lg border border-[#b42a2a] bg-white p-3 text-sm font-medium text-[#b42a2a]">{error}</p>}
 
       <section>
         <h2 className="mb-2 font-[family-name:var(--font-display)] text-2xl font-semibold">Courses</h2>
         <form
           className="mb-4 flex flex-wrap items-end gap-2"
-          onSubmit={(e) => {
+          onSubmit={async (e) => {
             e.preventDefault()
-            run(supabase.from('courses').insert({ code, name, kind, teacher_id: teacher || null }))
+            setError(null)
+            const clash = courses.find((c) => c.code.toLowerCase() === code.trim().toLowerCase())
+            if (clash) return setError(`The code "${code.trim()}" is already used by ${clash.name}. Every course needs its own code, for example ${code.trim()}-T.`)
+            const tid = await resolveTeacher(teacher)
+            if (!tid) return
+            await run(supabase.from('courses').insert({ code, name, kind, teacher_id: tid }))
             setCode('')
             setName('')
+            setTeacher('')
           }}
         >
           <label className="text-sm font-medium">Code<input className={`${field} mt-1 block w-28`} value={code} onChange={(e) => setCode(e.target.value)} required placeholder="WEB-301" /></label>
           <label className="text-sm font-medium">Name<input className={`${field} mt-1 block w-52`} value={name} onChange={(e) => setName(e.target.value)} required placeholder="Web Design" /></label>
           <label className="text-sm font-medium">Teacher
-            <select className={`${field} mt-1 block`} value={teacher} onChange={(e) => setTeacher(e.target.value)}>
-              <option value="">Not assigned</option>
-              {teachers.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
-            </select>
+            <input className={`${field} mt-1 block w-52`} list="teacher-names" value={teacher} onChange={(e) => setTeacher(e.target.value)} required placeholder="Type a teacher name" autoComplete="off" />
           </label>
+          {teacher.trim() && !teachers.some((t) => t.name.toLowerCase().includes(teacher.trim().toLowerCase())) && <p className="basis-full text-xs text-muted">&ldquo;{teacher.trim()}&rdquo; is not in the list yet. It will be added as a new teacher when you add the course.</p>}
           <label className="text-sm font-medium">Category
             <select className={`${field} mt-1 block`} value={kind} onChange={(e) => setKind(e.target.value)}><option value="theory">Theory</option><option value="lab">Lab</option></select>
           </label>
           <button className={btn}>Add course</button>
         </form>
-        <div className="grid gap-4 md:grid-cols-2">
-          {courses.map((c) => {
+        <div className="space-y-8">
+          {groups.map((g) => (
+            <div key={g.key}>
+              <h3 className="mb-2 text-sm font-semibold uppercase tracking-wide text-muted">{g.title}</h3>
+              <div className="grid items-start gap-4 md:grid-cols-2">
+                {[{ label: 'Theory', list: g.theory }, { label: 'Labs', list: g.labs }].map((col) => (
+                  <div key={col.label} className="space-y-4">
+                    {col.list.length === 0 && <p className="rounded-xl border border-dashed border-rule p-4 text-sm text-muted">No {col.label.toLowerCase()} for this subject.</p>}
+                    {col.list.map((c) => {
             const free = students.filter((s) => !c.students.includes(s.id))
             return (
               <div key={c.id} className="card p-4">
@@ -80,10 +116,24 @@ export default function AdminPanel({ courses, users }: { courses: AdminCourse[];
                     <h3 className="font-[family-name:var(--font-display)] text-2xl font-semibold leading-tight">{c.name}</h3>
                     <p className="text-sm text-muted">{c.code}</p>
                   </div>
-                  <select aria-label={`Teacher for ${c.name}`} className={field} value={c.teacherId ?? ''} onChange={(e) => run(supabase.from('courses').update({ teacher_id: e.target.value || null }).eq('id', c.id))}>
-                    <option value="">No teacher</option>
-                    {teachers.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
-                  </select>
+                  <input
+                    key={`${c.id}-${c.teacherId ?? ''}`}
+                    aria-label={`Teacher for ${c.name}`}
+                    className={`${field} w-44`}
+                    list="teacher-names"
+                    placeholder="Type a teacher name"
+                    autoComplete="off"
+                    defaultValue={c.teacherId ? nameOf(c.teacherId) : ''}
+                    onBlur={async (e) => {
+                      const input = e.currentTarget
+                      const v = input.value.trim()
+                      setError(null)
+                      const tid = v ? await resolveTeacher(v) : null
+                      if (v && !tid) { input.value = c.teacherId ? nameOf(c.teacherId) : ''; return }
+                      if (tid !== c.teacherId) await run(supabase.from('courses').update({ teacher_id: tid }).eq('id', c.id))
+                    }}
+                    onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
+                  />
                 </div>
                 <div className="mt-3 flex flex-wrap items-center gap-2">
                   <select aria-label={`Category for ${c.name}`} className={field} value={c.kind} onChange={(e) => run(supabase.from('courses').update({ kind: e.target.value }).eq('id', c.id))}>
@@ -130,9 +180,17 @@ export default function AdminPanel({ courses, users }: { courses: AdminCourse[];
                     {free.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
                   </select>
                 )}
+                <div className="mt-4 border-t border-rule pt-3">
+                  <button className="btn-link is-danger" onClick={() => window.confirm(`Delete the course "${c.name}"? Its students list, timetable and all attendance records are deleted too. This cannot be undone.`) && run(supabase.from('courses').delete().eq('id', c.id))}>Delete course</button>
+                </div>
               </div>
             )
-          })}
+                    })}
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
         </div>
       </section>
 

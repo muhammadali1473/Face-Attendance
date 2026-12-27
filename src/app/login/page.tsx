@@ -1,6 +1,6 @@
 'use client'
 
-import { Suspense, useState } from 'react'
+import { Suspense, useEffect, useState } from 'react'
 import Link from 'next/link'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { createClient } from '@/lib/supabase/client'
@@ -8,6 +8,13 @@ import { Icon, Logo } from '@/components/Icon'
 import { STUDENT_PORTAL, TEACHER_SIGNUP } from '@/lib/features'
 
 const CAN_SIGN_UP = STUDENT_PORTAL || TEACHER_SIGNUP
+
+function withTimeout<T>(p: PromiseLike<T>, ms = 20000): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('timeout')), ms)
+    Promise.resolve(p).then((v) => { clearTimeout(t); resolve(v) }, (e) => { clearTimeout(t); reject(e) })
+  })
+}
 
 function LoginForm() {
   const router = useRouter()
@@ -21,34 +28,43 @@ function LoginForm() {
   const [loading, setLoading] = useState(false)
   const [stage, setStage] = useState('')
 
+  // Warm up the page we land on so the last step after signing in is quick.
+  useEffect(() => { router.prefetch('/') }, [router])
+
   async function submit(e: React.FormEvent) {
     e.preventDefault()
     setLoading(true)
     setError(null)
-    if (mode === 'signup') {
-      setStage('Creating your account…')
-      const res = await fetch('/api/signup', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ email, password, fullName }),
-      })
-      if (!res.ok) {
-        setError((await res.json()).error ?? 'Sign up failed')
+    try {
+      if (mode === 'signup') {
+        setStage('Creating your account…')
+        const res = await withTimeout(fetch('/api/signup', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ email, password, fullName }),
+        }))
+        if (!res.ok) {
+          setError((await res.json().catch(() => ({}))).error ?? 'Sign up failed')
+          setLoading(false)
+          return
+        }
+      }
+      setStage(mode === 'signup' ? 'Signing you in…' : 'Signing in…')
+      const { error: err } = await withTimeout(createClient().auth.signInWithPassword({ email, password }))
+      if (err) {
+        setError(err.message)
         setLoading(false)
         return
       }
-    }
-    setStage(mode === 'signup' ? 'Signing you in…' : 'Signing in…')
-    const { error: err } = await createClient().auth.signInWithPassword({ email, password })
-    if (err) {
-      setError(err.message)
+      setStage('Opening your classes…')
+      const next = params.get('next')
+      router.push(next && next.startsWith('/') && !next.startsWith('//') ? next : '/')
+      router.refresh()
+    } catch {
+      // A hung or failed request must not leave the button stuck on "Please wait".
+      setError('This is taking too long. Check your connection and try again.')
       setLoading(false)
-      return
     }
-    setStage('Opening your classes…')
-    const next = params.get('next')
-    router.push(next && next.startsWith('/') && !next.startsWith('//') ? next : '/')
-    router.refresh()
   }
 
   const input = 'field mt-1.5 w-full'
