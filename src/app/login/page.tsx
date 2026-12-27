@@ -3,7 +3,6 @@
 import { Suspense, useEffect, useState } from 'react'
 import Link from 'next/link'
 import { useRouter, useSearchParams } from 'next/navigation'
-import { createClient } from '@/lib/supabase/client'
 import { Icon, Logo } from '@/components/Icon'
 import { STUDENT_PORTAL, TEACHER_SIGNUP } from '@/lib/features'
 
@@ -58,9 +57,16 @@ function LoginForm() {
       }
       step = 'signin'
       setStage(mode === 'signup' ? 'Signing you in…' : 'Signing in…')
-      const { error: err } = await withTimeout(createClient().auth.signInWithPassword({ email, password }))
-      if (err) {
-        setError(err.message)
+      // signed in by the server, which counts wrong passwords and locks sign-in after too many
+      const abort = new AbortController()
+      const res = await withTimeout(fetch('/api/login', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email, password }),
+        signal: abort.signal,
+      }), 20000, () => abort.abort())
+      if (!res.ok) {
+        setError((await res.json().catch(() => ({}))).error ?? 'Could not sign in. Try again.')
         setLoading(false)
         return
       }
@@ -101,7 +107,7 @@ function LoginForm() {
         </label>
         <label className="block text-sm font-medium">Password
           <span className="relative mt-1.5 block">
-            <input className="field w-full pr-20" type={showPassword ? 'text' : 'password'} minLength={6} value={password} onChange={(e) => setPassword(e.target.value)} required autoComplete={mode === 'signin' ? 'current-password' : 'new-password'} />
+            <input className="field w-full pr-20" type={showPassword ? 'text' : 'password'} minLength={mode === 'signup' ? 8 : undefined} value={password} onChange={(e) => setPassword(e.target.value)} required autoComplete={mode === 'signin' ? 'current-password' : 'new-password'} />
             <button type="button" onClick={() => setShowPassword((v) => !v)} aria-pressed={showPassword} aria-label={showPassword ? 'Hide password' : 'Show password'} className="absolute inset-y-0 right-1.5 flex items-center rounded-full px-3 text-sm font-semibold text-muted hover:text-ink">
               {showPassword ? 'Hide' : 'Show'}
             </button>

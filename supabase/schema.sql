@@ -408,3 +408,79 @@ create policy "terms read" on public.terms for select using (auth.uid() is not n
 drop policy if exists "terms admin write" on public.terms;
 create policy "terms admin write" on public.terms for all using (public.is_admin()) with check (public.is_admin());
 alter table public.courses add column if not exists term_id uuid references public.terms(id) on delete set null;
+
+-- ---------------------------------------------------------------------------
+-- Security: tamper-evident audit log and login-attempt tracking
+-- ---------------------------------------------------------------------------
+-- Only database triggers and the server write to audit_log. There is no insert, update or delete policy
+-- and the grants are removed, so nobody can edit or erase an entry through the API, not even an admin.
+create table if not exists public.audit_log (
+  id bigint generated always as identity primary key,
+  at timestamptz not null default now(),
+  actor uuid,
+  action text not null,
+  subject text,
+  detail jsonb not null default '{}'
+);
+create index if not exists audit_log_at_idx on public.audit_log(at desc);
+alter table public.audit_log enable row level security;
+drop policy if exists "audit admin read" on public.audit_log;
+create policy "audit admin read" on public.audit_log for select using (public.is_admin());
+revoke insert, update, delete, truncate on public.audit_log from anon, authenticated;
+
+create or replace function public.audit_attendance() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if tg_op = 'INSERT' then
+    if new.method = 'manual' then
+      insert into public.audit_log(actor, action, subject, detail)
+      values (auth.uid(), 'attendance.manual', new.student_id::text, jsonb_build_object('session', new.session_id, 'status', new.status, 'note', new.note));
+    end if;
+  elsif tg_op = 'UPDATE' then
+    if old.status is distinct from new.status then
+      insert into public.audit_log(actor, action, subject, detail)
+      values (auth.uid(), 'attendance.change', new.student_id::text, jsonb_build_object('session', new.session_id, 'from', old.status, 'to', new.status, 'method', new.method));
+    end if;
+  else
+    insert into public.audit_log(actor, action, subject, detail)
+    values (auth.uid(), 'attendance.delete', old.student_id::text, jsonb_build_object('session', old.session_id, 'status', old.status));
+  end if;
+  return null;
+end $$;
+drop trigger if exists audit_attendance on public.attendance;
+create trigger audit_attendance after insert or update or delete on public.attendance
+  for each row execute function public.audit_attendance();
+
+create or replace function public.audit_course() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if tg_op = 'INSERT' then
+    insert into public.audit_log(actor, action, subject, detail) values (auth.uid(), 'course.create', new.id::text, jsonb_build_object('code', new.code, 'name', new.name));
+  elsif tg_op = 'UPDATE' then
+    if old.teacher_id is distinct from new.teacher_id then
+      insert into public.audit_log(actor, action, subject, detail) values (auth.uid(), 'course.teacher', new.id::text, jsonb_build_object('code', new.code, 'from', old.teacher_id, 'to', new.teacher_id));
+    end if;
+  else
+    insert into public.audit_log(actor, action, subject, detail) values (auth.uid(), 'course.delete', old.id::text, jsonb_build_object('code', old.code, 'name', old.name));
+  end if;
+  return null;
+end $$;
+drop trigger if exists audit_course on public.courses;
+create trigger audit_course after insert or update or delete on public.courses
+  for each row execute function public.audit_course();
+
+-- Every sign-in attempt, used to lock an account or address out for 15 minutes after repeated failures.
+create table if not exists public.login_attempts (
+  id bigint generated always as identity primary key,
+  at timestamptz not null default now(),
+  email text not null,
+  ip text,
+  ok boolean not null
+);
+create index if not exists login_attempts_email_idx on public.login_attempts(email, at desc);
+create index if not exists login_attempts_ip_idx on public.login_attempts(ip, at desc);
+create index if not exists login_attempts_at_idx on public.login_attempts(at desc);
+alter table public.login_attempts enable row level security;
+drop policy if exists "login attempts admin read" on public.login_attempts;
+create policy "login attempts admin read" on public.login_attempts for select using (public.is_admin());
+revoke insert, update, delete, truncate on public.login_attempts from anon, authenticated;

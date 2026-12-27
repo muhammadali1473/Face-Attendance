@@ -13,9 +13,9 @@ const TABS = [
 
 // Tabs shared by every teacher page; the current page is marked so people know where they are.
 function Tabs({ admin, path }: { admin: boolean; path: string | null }) {
-  const tabs = admin ? [{ href: '/admin', label: 'Administration' }, ...TABS] : TABS
+  const tabs = admin ? [{ href: '/admin', label: 'Administration' }, { href: '/admin/security', label: 'Security' }, ...TABS] : TABS
   const here = path ?? ''
-  const current = (href: string) => (path === null ? false : (href === '/teacher' ? here === href || here.startsWith('/teacher/course') || here.startsWith('/teacher/session') || here.startsWith('/teacher/kiosk') : here === href || here.startsWith(href + '/')))
+  const current = (href: string) => (path === null ? false : (href === '/teacher' ? here === href || here.startsWith('/teacher/course') || here.startsWith('/teacher/session') || here.startsWith('/teacher/kiosk') : here === href || (href !== '/admin' && here.startsWith(href + '/'))))
   return (
     <nav aria-label="Sections" className="tabs">
       {tabs.map((t) => (

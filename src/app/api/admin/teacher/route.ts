@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { requireRole } from '@/lib/roles'
 import { createAdminClient } from '@/lib/supabase/server'
+import { audit } from '@/lib/audit'
 
 // Admin-only: add a teacher by name so a course can be given to them straight away. The teacher has no login
 // until they sign up themselves; the admin can then assign their courses to the new account.
@@ -29,5 +30,6 @@ export async function POST(request: Request) {
     await db.auth.admin.deleteUser(data.user.id)
     return NextResponse.json({ error: 'Could not add the teacher.' }, { status: 500 })
   }
+  await audit(admin.id, 'teacher.create', data.user.id, { name })
   return NextResponse.json({ ok: true, id: data.user.id })
 }

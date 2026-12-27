@@ -7,8 +7,8 @@ import { STUDENT_PORTAL, TEACHER_SIGNUP } from '@/lib/features'
 export async function POST(request: Request) {
   if (!STUDENT_PORTAL && !TEACHER_SIGNUP) return NextResponse.json({ error: 'Sign-up is closed. Accounts are issued by the department administrator.' }, { status: 403 })
   const { email, password, fullName } = await request.json().catch(() => ({}))
-  if (typeof email !== 'string' || !email.includes('@') || typeof password !== 'string' || password.length < 6) {
-    return NextResponse.json({ error: 'Enter a valid email and a password of 6+ characters.' }, { status: 400 })
+  if (typeof email !== 'string' || !email.includes('@') || typeof password !== 'string' || password.length < 8 || password.length > 200) {
+    return NextResponse.json({ error: 'Enter a valid email and a password of 8 or more characters.' }, { status: 400 })
   }
   const name = typeof fullName === 'string' ? fullName.trim().slice(0, 80) : ''
   if (!STUDENT_PORTAL && name.length < 2) return NextResponse.json({ error: 'Enter your full name.' }, { status: 400 })
