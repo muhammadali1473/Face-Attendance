@@ -13,6 +13,44 @@ const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
 const field = 'field'
 const btn = 'btn-secondary btn-sm'
 
+// The editable details of one course (teacher, category, room) with a visible Save button.
+function CourseFields({ course, teacherName, onSave }: { course: AdminCourse; teacherName: string; onSave: (v: { code: string; name: string; teacher: string; kind: string; room: string | null }) => Promise<boolean> }) {
+  const [code, setCode] = useState(course.code)
+  const [name, setName] = useState(course.name)
+  const [teacher, setTeacher] = useState(teacherName)
+  const [kind, setKind] = useState(course.kind)
+  const [room, setRoom] = useState(course.room ?? '')
+  const [state, setState] = useState<'idle' | 'saving' | 'saved'>('idle')
+  async function save(e: React.FormEvent) {
+    e.preventDefault()
+    setState('saving')
+    const ok = await onSave({ code: code.trim(), name: name.trim(), teacher, kind, room: room.trim() || null })
+    setState(ok ? 'saved' : 'idle')
+  }
+  return (
+    <form onSubmit={save} className="mt-3 flex flex-wrap items-end gap-2">
+      <label className="text-xs font-medium text-muted">Code
+        <input className={`${field} mt-1 block w-28`} value={code} onChange={(e) => { setCode(e.target.value); setState('idle') }} required />
+      </label>
+      <label className="text-xs font-medium text-muted">Name
+        <input className={`${field} mt-1 block w-48`} value={name} onChange={(e) => { setName(e.target.value); setState('idle') }} required />
+      </label>
+      <label className="text-xs font-medium text-muted">Teacher
+        <input className={`${field} mt-1 block w-44`} list="teacher-names" placeholder="Type a teacher name" autoComplete="off" value={teacher} onChange={(e) => { setTeacher(e.target.value); setState('idle') }} />
+      </label>
+      <label className="text-xs font-medium text-muted">Category
+        <select className={`${field} mt-1 block`} value={kind} onChange={(e) => { setKind(e.target.value); setState('idle') }}>
+          <option value="theory">Theory</option><option value="lab">Lab</option>
+        </select>
+      </label>
+      <label className="text-xs font-medium text-muted">Room
+        <input className={`${field} mt-1 block w-32`} placeholder="e.g. CS-3" value={room} onChange={(e) => { setRoom(e.target.value); setState('idle') }} />
+      </label>
+      <button disabled={state === 'saving'} className="btn-primary btn-sm">{state === 'saving' ? 'Saving…' : state === 'saved' ? 'Saved ✓' : 'Save course'}</button>
+    </form>
+  )
+}
+
 export default function AdminPanel({ courses, users }: { courses: AdminCourse[]; users: AdminUser[] }) {
   const router = useRouter()
   const supabase = createClient()
@@ -28,14 +66,22 @@ export default function AdminPanel({ courses, users }: { courses: AdminCourse[];
   const students = users.filter((u) => u.role === 'student')
   // One block per subject: courses with the same name sit together, theory on the left and labs on the right.
   const subjectOf = (n: string) => n.replace(/\s*\(theory\)\s*/i, ' ').replace(/\s+lab\s*$/i, '').replace(/\s+/g, ' ').trim()
-  const groups = Object.values(
-    courses.reduce<Record<string, { key: string; title: string; theory: AdminCourse[]; labs: AdminCourse[] }>>((acc, c) => {
-      const title = subjectOf(c.name)
-      const g = (acc[title.toLowerCase()] ??= { key: title.toLowerCase(), title, theory: [], labs: [] })
-      ;(c.kind === 'lab' ? g.labs : g.theory).push(c)
-      return acc
-    }, {}),
-  ).sort((a, b) => a.title.localeCompare(b.title))
+  type Group = { key: string; title: string; theory: AdminCourse[]; labs: AdminCourse[] }
+  const byName = courses.reduce<Record<string, Group>>((acc, c) => {
+    const title = subjectOf(c.name)
+    const g = (acc[title.toLowerCase()] ??= { key: title.toLowerCase(), title, theory: [], labs: [] })
+    ;(c.kind === 'lab' ? g.labs : g.theory).push(c)
+    return acc
+  }, {})
+  // A lab with a short name ("Web Lab", "ML Lab") joins the theory subject it abbreviates ("Web Design", "Machine Learning").
+  const initials = (t: string) => t.split(' ').map((w) => w[0]).join('')
+  const abbreviates = (short: string, full: string) => short !== full && (full.startsWith(short + ' ') || initials(full) === short)
+  for (const g of Object.values(byName)) {
+    if (g.theory.length > 0 || g.labs.length === 0) continue
+    const home = Object.values(byName).find((o) => o !== g && o.theory.length > 0 && abbreviates(g.key, o.key))
+    if (home) { home.labs.push(...g.labs); g.labs = [] }
+  }
+  const groups = Object.values(byName).filter((g) => g.theory.length + g.labs.length > 0).sort((a, b) => a.title.localeCompare(b.title))
   const nameOf = (id: string) => users.find((u) => u.id === id)?.name ?? 'Unknown'
   // Matches what was typed to one teacher: exact name first, then a name that contains the text (only if it is unique).
   // A name that matches nobody is a new teacher, so it is added by name; a short text that fits several people is asked again.
@@ -97,7 +143,7 @@ export default function AdminPanel({ courses, users }: { courses: AdminCourse[];
           <label className="text-sm font-medium">Category
             <select className={`${field} mt-1 block`} value={kind} onChange={(e) => setKind(e.target.value)}><option value="theory">Theory</option><option value="lab">Lab</option></select>
           </label>
-          <button className={btn}>Add course</button>
+          <button className="btn-primary btn-sm">Save new course</button>
         </form>
         <div className="space-y-8">
           {groups.map((g) => (
@@ -116,31 +162,24 @@ export default function AdminPanel({ courses, users }: { courses: AdminCourse[];
                     <h3 className="font-[family-name:var(--font-display)] text-2xl font-semibold leading-tight">{c.name}</h3>
                     <p className="text-sm text-muted">{c.code}</p>
                   </div>
-                  <input
-                    key={`${c.id}-${c.teacherId ?? ''}`}
-                    aria-label={`Teacher for ${c.name}`}
-                    className={`${field} w-44`}
-                    list="teacher-names"
-                    placeholder="Type a teacher name"
-                    autoComplete="off"
-                    defaultValue={c.teacherId ? nameOf(c.teacherId) : ''}
-                    onBlur={async (e) => {
-                      const input = e.currentTarget
-                      const v = input.value.trim()
-                      setError(null)
-                      const tid = v ? await resolveTeacher(v) : null
-                      if (v && !tid) { input.value = c.teacherId ? nameOf(c.teacherId) : ''; return }
-                      if (tid !== c.teacherId) await run(supabase.from('courses').update({ teacher_id: tid }).eq('id', c.id))
-                    }}
-                    onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
-                  />
                 </div>
-                <div className="mt-3 flex flex-wrap items-center gap-2">
-                  <select aria-label={`Category for ${c.name}`} className={field} value={c.kind} onChange={(e) => run(supabase.from('courses').update({ kind: e.target.value }).eq('id', c.id))}>
-                    <option value="theory">Theory</option><option value="lab">Lab</option>
-                  </select>
-                  <input aria-label={`Room for ${c.name}`} className={`${field} w-36`} placeholder="Room, e.g. CS-3" defaultValue={c.room ?? ''} onBlur={(e) => { const v = e.target.value.trim() || null; if (v !== c.room) run(supabase.from('courses').update({ room: v }).eq('id', c.id)) }} />
-                </div>
+                <CourseFields
+                  key={c.id}
+                  course={c}
+                  teacherName={c.teacherId ? nameOf(c.teacherId) : ''}
+                  onSave={async ({ code: newCode, name: newName, teacher: teacherText, kind, room }) => {
+                    setError(null)
+                    const clash = courses.find((o) => o.id !== c.id && o.code.toLowerCase() === newCode.toLowerCase())
+                    if (clash) { setError(`The code "${newCode}" is already used by ${clash.name}. Every course needs its own code.`); return false }
+                    const t = teacherText.trim()
+                    const tid = t ? await resolveTeacher(t) : null
+                    if (t && !tid) return false
+                    const { error: err } = await supabase.from('courses').update({ code: newCode, name: newName, teacher_id: tid, kind, room }).eq('id', c.id)
+                    if (err) { setError(err.message); return false }
+                    router.refresh()
+                    return true
+                  }}
+                />
                 <ul className="mt-3 flex flex-wrap gap-1.5">
                   {c.students.map((sid) => (
                     <li key={sid} className="flex items-center gap-1 rounded-full border border-rule px-2.5 py-0.5 text-xs">

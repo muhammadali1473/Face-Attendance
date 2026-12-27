@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
-import Link from 'next/link'
 import { createClient } from '@/lib/supabase/client'
 import { detectFaces, loadFaceApi, openCamera } from '@/lib/face'
 import { bestMatch, eyeAspectRatio, Verifier, type GalleryEntry } from '@/lib/match'
@@ -11,6 +10,10 @@ import { Icon, STATUS_ICON } from '@/components/Icon'
 
 export type KioskStudent = { id: string; name: string; roll: string | null }
 type Rec = { status: Status; marked_at: string; method: string }
+
+const PROMPTS = ['Look straight at the camera', 'Turn your head a little to the left', 'Turn your head a little to the right', 'Tilt your head up a little', 'Tilt your head down a little']
+const SAMPLES = PROMPTS.length
+const ROLL = /^[A-Za-z0-9-]{3,30}$/
 
 type Props = {
   sessionId: string
@@ -22,7 +25,7 @@ type Props = {
   initial: Record<string, Rec>
 }
 
-export default function Kiosk({ sessionId, courseId, courseName, startsAt, closed: initiallyClosed, students, initial }: Props) {
+export default function Kiosk({ sessionId, courseId, courseName, startsAt, closed: initiallyClosed, students: initialStudents, initial }: Props) {
   const router = useRouter()
   const supabase = useMemo(() => createClient(), [])
   const video = useRef<HTMLVideoElement>(null)
@@ -47,6 +50,15 @@ export default function Kiosk({ sessionId, courseId, courseName, startsAt, close
   const [unknown, setUnknown] = useState(false)
   const unknownRef = useRef(false)
   const bannerTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const [students, setStudents] = useState<KioskStudent[]>(initialStudents)
+  const studentsRef = useRef<KioskStudent[]>(initialStudents)
+  const [regOpen, setRegOpen] = useState(false)
+  const [walkName, setWalkName] = useState('')
+  const [walkRoll, setWalkRoll] = useState('')
+  const [walkConsent, setWalkConsent] = useState(false)
+  const [regStatus, setRegStatus] = useState<{ step: number; hint: string } | null>(null)
+  const [regMessage, setRegMessage] = useState<string | null>(null)
+  const regRef = useRef<{ samples: number[][]; last: number; name: string; roll: string } | null>(null)
 
   const setRec = useCallback((id: string, rec: Rec) => {
     recordsRef.current = { ...recordsRef.current, [id]: rec }
@@ -75,6 +87,8 @@ export default function Kiosk({ sessionId, courseId, courseName, startsAt, close
 
   const stopCamera = useCallback(() => {
     running.current = false
+    regRef.current = null
+    setRegStatus(null)
     focusRef.current = null
     setFocusId(null)
     unknownRef.current = false
@@ -96,6 +110,47 @@ export default function Kiosk({ sessionId, courseId, courseName, startsAt, close
     }
     verifier.current.forget(id)
     pending.current.delete(id)
+  }
+
+  async function loadGallery() {
+    const g = await supabase.rpc('course_face_gallery', { p_course: courseId })
+    if (g.error) return
+    gallery.current = (g.data ?? []).map((r: { student_id: string; full_name: string; descriptors: number[][] }) => ({ id: r.student_id, name: r.full_name, descriptors: r.descriptors }))
+    setEnrolled(gallery.current.length)
+  }
+
+  // A new person: save them with the name and roll number typed, enrol them, store their face, and mark them
+  // present in this class straight away so they show on the list.
+  async function submitWalkin(name: string, roll: string, samples: number[][]) {
+    const res = await fetch('/api/faces/walkin', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ fullName: name, rollNo: roll, courseId, descriptors: samples, consent: true }) })
+    const body = await res.json().catch(() => ({}))
+    regRef.current = null
+    setRegStatus(null)
+    if (!res.ok) {
+      setRegMessage(body.error ?? 'Could not register. Please try again.')
+      return
+    }
+    const st = body.student as { id: string; name: string; roll: string | null }
+    studentsRef.current = [...studentsRef.current, { id: st.id, name: st.name, roll: st.roll }]
+    setStudents(studentsRef.current)
+    setWalkName('')
+    setWalkRoll('')
+    setWalkConsent(false)
+    setRegMessage(null)
+    setRegOpen(false)
+    const m = await supabase.rpc('mark_attendance', { p_session: sessionId, p_student: st.id, p_method: 'face', p_confidence: 0 })
+    if (m.error) setError(m.error.message)
+    else if (m.data === 'present' || m.data === 'late') setRec(st.id, { status: m.data as Status, marked_at: new Date().toISOString(), method: 'face' })
+    flash(`${st.name}${st.roll ? ` · ${st.roll}` : ''}: registered, ${m.data === 'late' ? 'late' : 'present'}`, STATUS_COLOR.present)
+    await loadGallery()
+  }
+
+  async function startRegistration() {
+    if (walkName.trim().length < 2 || !ROLL.test(walkRoll.trim()) || !walkConsent) return
+    setRegMessage(null)
+    if (camera === 'off') await startCamera()
+    regRef.current = { samples: [], last: 0, name: walkName.trim().replace(/\s+/g, ' '), roll: walkRoll.trim().toUpperCase() }
+    setRegStatus({ step: 0, hint: '' })
   }
 
   async function startCamera() {
@@ -126,6 +181,33 @@ export default function Kiosk({ sessionId, courseId, courseName, startsAt, close
           ctx.font = '600 22px sans-serif'
         }
         const now = Date.now()
+        const reg = regRef.current
+        if (reg) {
+          // registration: take samples of the single face in front of the camera
+          if (faces.length === 0) setRegStatus({ step: reg.samples.length, hint: 'No face found. Move closer and face the camera.' })
+          else if (faces.length > 1) setRegStatus({ step: reg.samples.length, hint: 'Only one person should be in front of the camera.' })
+          else if (faces[0].detection.box.width / v.videoWidth < 0.2) setRegStatus({ step: reg.samples.length, hint: 'Come a little closer.' })
+          else {
+            setRegStatus({ step: reg.samples.length, hint: '' })
+            if (now - reg.last > 1500) {
+              reg.last = now
+              reg.samples.push(Array.from(faces[0].descriptor))
+              setRegStatus({ step: reg.samples.length, hint: '' })
+              if (reg.samples.length >= SAMPLES) {
+                const done = { ...reg }
+                regRef.current = null
+                await submitWalkin(done.name, done.roll, done.samples)
+              }
+            }
+          }
+          if (ctx) for (const face of faces) {
+            const b = face.detection.box
+            ctx.strokeStyle = '#5ee0b4'
+            ctx.strokeRect(b.x, b.y, b.width, b.height)
+          }
+          if (running.current) setTimeout(loop, 150)
+          return
+        }
         let seen: string | null = null
         let sawUnknown = false
         for (const face of faces) {
@@ -135,7 +217,7 @@ export default function Kiosk({ sessionId, courseId, courseName, startsAt, close
           let label = 'Need to register first'
           if (m) {
             const done = recordsRef.current[m.id]
-            const roll = students.find((x) => x.id === m.id)?.roll
+            const roll = studentsRef.current.find((x) => x.id === m.id)?.roll
             const who = roll ? `${m.name} · ${roll}` : m.name
             if (done && done.status !== 'absent') {
               color = '#0f8a63'
@@ -213,6 +295,9 @@ export default function Kiosk({ sessionId, courseId, courseName, startsAt, close
           <canvas ref={overlay} className="absolute inset-0 h-full w-full" />
           {camera === 'off' && <p className="absolute inset-0 flex items-center justify-center px-6 text-center text-white/80">{closed ? 'This class is closed.' : 'Start the camera and ask students to step forward one at a time.'}</p>}
           {camera === 'loading' && <p className="absolute inset-0 flex items-center justify-center bg-black/50 text-white">Loading face recognition…</p>}
+          {regStatus && (
+            <p role="status" className="absolute inset-x-0 bottom-0 bg-black/70 px-4 py-3 text-center text-lg font-semibold text-white">{regStatus.hint || `${PROMPTS[Math.min(regStatus.step, SAMPLES - 1)]} (${regStatus.step}/${SAMPLES})`}</p>
+          )}
           {banner && (
             <p role="status" className="absolute inset-x-0 top-0 px-4 py-3 text-center text-xl font-bold text-white" style={{ background: banner.color }}>{banner.text}</p>
           )}
@@ -243,11 +328,30 @@ export default function Kiosk({ sessionId, courseId, courseName, startsAt, close
           <span style={{ color: STATUS_COLOR.absent }}>Absent {counts.absent}</span>
           {!closed && <span className="text-muted">Waiting {waiting}</span>}
         </p>
-        {!closed && (unknown || students.length === 0) && (
-          <div role="status" className="mt-3 rounded-xl border border-[#c98a0b] bg-white p-4 text-sm">
-            <p className="font-semibold">{students.length === 0 ? 'No students on this course yet.' : 'This face is not registered yet.'}</p>
-            <p className="mt-1 text-muted">Add the student and register their face on the classroom screen. It takes about 15 seconds, then they are marked automatically.</p>
-            <Link href="/teacher/kiosk" className="btn-primary btn-sm mt-3">Register a student</Link>
+        {!closed && !regOpen && !regStatus && (
+          <div role="status" className={`mt-3 rounded-xl border bg-white p-4 text-sm ${unknown || students.length === 0 ? 'border-[#c98a0b]' : 'border-rule'}`}>
+            {(unknown || students.length === 0) && <p className="font-semibold">{students.length === 0 ? 'No students on this course yet.' : 'This face is not registered yet.'}</p>}
+            <p className="mt-1 text-muted">Register a new student here. They are saved, added to this course and marked present straight away.</p>
+            <button type="button" onClick={() => setRegOpen(true)} className="btn-primary btn-sm mt-3"><Icon name="scan" size={14} />Register a student</button>
+          </div>
+        )}
+        {!closed && (regOpen || regStatus) && (
+          <div className="card mt-3 space-y-3 p-4" role="dialog" aria-label="Register a student">
+            <p className="font-[family-name:var(--font-display)] text-xl leading-tight">Register a student</p>
+            <div className="grid gap-2 sm:grid-cols-2">
+              <input className="field w-full" placeholder="Full name" aria-label="Full name" value={walkName} onChange={(e) => setWalkName(e.target.value)} disabled={!!regStatus} />
+              <input className="field w-full" placeholder="Roll number, e.g. 24MDB-CS612" aria-label="Roll number" value={walkRoll} onChange={(e) => setWalkRoll(e.target.value)} disabled={!!regStatus} />
+            </div>
+            <label className="flex items-start gap-2 text-sm">
+              <input type="checkbox" className="mt-1" checked={walkConsent} onChange={(e) => setWalkConsent(e.target.checked)} disabled={!!regStatus} />
+              <span>I agree to have this face turned into numbers for attendance. No photo is saved.</span>
+            </label>
+            <div className="flex flex-wrap items-center gap-3">
+              <button disabled={!!regStatus || camera === 'loading' || walkName.trim().length < 2 || !ROLL.test(walkRoll.trim()) || !walkConsent} onClick={startRegistration} className="btn-primary btn-sm"><Icon name="scan" size={14} />{regStatus ? 'Scanning…' : 'Register and mark present'}</button>
+              {!regStatus && <button type="button" onClick={() => { setRegOpen(false); setRegMessage(null) }} className="btn-link">Cancel</button>}
+            </div>
+            <p className="text-xs text-muted">The camera starts and asks for {SAMPLES} head positions. It takes about 15 seconds.</p>
+            {regMessage && <p role="alert" className="text-sm font-medium text-[#b42a2a]">{regMessage}</p>}
           </div>
         )}
         <ul className="mt-3 divide-y divide-rule border-y border-rule">
@@ -269,12 +373,13 @@ export default function Kiosk({ sessionId, courseId, courseName, startsAt, close
                       <span className="flex items-center gap-1.5 text-muted"><Icon name="scan" size={15} />Not yet</span>
                     )
                   )}
-                  <select aria-label={`Mark ${s.name} by hand`} value="" onChange={(e) => e.target.value && manual(s.id, e.target.value as Status)} className="card px-1 py-1 text-xs">
-                    <option value="">Edit</option>
-                    <option value="present">Present</option>
-                    <option value="late">Late</option>
-                    <option value="absent">Absent</option>
-                  </select>
+                  {!closed && (
+                    <span role="group" aria-label={`Mark ${s.name}`} className="flex gap-1">
+                      {(['present', 'late', 'absent'] as Status[]).map((st) => (
+                        <button key={st} type="button" onClick={() => manual(s.id, st)} aria-pressed={r?.status === st} className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold capitalize ${r?.status === st ? 'text-white' : 'border-rule text-muted hover:text-ink'}`} style={r?.status === st ? { background: STATUS_COLOR[st], borderColor: STATUS_COLOR[st] } : undefined}>{st}</button>
+                      ))}
+                    </span>
+                  )}
                 </div>
               </li>
             )
