@@ -11,7 +11,7 @@ import PageSkeleton from '@/components/PageSkeleton'
 import StartClassButton from '@/components/StartClassButton'
 import { closeOverdue } from '@/lib/sessions'
 
-type SP = { from?: string; to?: string; year?: string; range?: string }
+type SP = { from?: string; to?: string; year?: string; range?: string; term?: string }
 type Slot = { weekday: number; start_time: string; minutes: number }
 type Sess = { id: string; starts_at: string; ends_at: string | null; status: string }
 
@@ -36,7 +36,8 @@ function weekdayOf(key: string): number {
 }
 
 // The period being looked at: a custom range, one calendar year, this month, the last 30 days, or everything.
-function resolveRange(sp: SP, today: string): { from: string | null; to: string | null; label: string } {
+function resolveRange(sp: SP, today: string, term: { name: string; starts_on: string; ends_on: string } | null): { from: string | null; to: string | null; label: string } {
+  if (term && !isDayKey(sp.from) && !isDayKey(sp.to)) return { from: term.starts_on, to: term.ends_on, label: term.name }
   if (isDayKey(sp.from) || isDayKey(sp.to)) {
     const from = isDayKey(sp.from) ? sp.from : null
     const to = isDayKey(sp.to) ? sp.to : null
@@ -60,7 +61,7 @@ async function Report({ params, searchParams }: { params: Promise<{ id: string }
   const today = todayKey()
 
   const [{ data: course }, { data: roster }, { data: allSessions }, { data: slotRows }] = await Promise.all([
-    supabase.from('courses').select('id,code,name,kind,room,teacher:profiles!courses_teacher_id_fkey(full_name)').eq('id', id).maybeSingle(),
+    supabase.from('courses').select('id,code,name,kind,room,term:terms(id,name,starts_on,ends_on),teacher:profiles!courses_teacher_id_fkey(full_name)').eq('id', id).maybeSingle(),
     supabase.from('enrollments').select('profiles(id,full_name,roll_no,student_code)').eq('course_id', id),
     supabase.from('class_sessions').select('id,starts_at,ends_at,status').eq('course_id', id).order('starts_at', { ascending: true }).limit(2000),
     supabase.from('course_slots').select('weekday,start_time,minutes').eq('course_id', id),
@@ -70,7 +71,10 @@ async function Report({ params, searchParams }: { params: Promise<{ id: string }
   const slots = ((slotRows ?? []) as Slot[]).sort((a, b) => a.weekday - b.weekday || a.start_time.localeCompare(b.start_time))
   const sessionsAll = (allSessions ?? []) as Sess[]
   const years = [...new Set(sessionsAll.map((s) => dayKey(s.starts_at).slice(0, 4)))].sort().reverse()
-  const range = resolveRange(sp, today)
+  const courseTerm = (course.term as unknown as { id: string; name: string; starts_on: string; ends_on: string } | null) ?? null
+  const { data: termList } = await supabase.from('terms').select('id,name,starts_on,ends_on').order('starts_on', { ascending: false })
+  const chosen = (termList ?? []).find((t) => t.id === sp.term) ?? null
+  const range = resolveRange(sp, today, chosen)
   const inRange = sessionsAll.filter((s) => {
     const d = dayKey(s.starts_at)
     return (!range.from || d >= range.from) && (!range.to || d <= range.to)
@@ -134,14 +138,14 @@ async function Report({ params, searchParams }: { params: Promise<{ id: string }
     <Link key={text} href={href} scroll={false} aria-current={on ? 'true' : undefined} className={`rounded-full border px-3 py-1 text-sm font-semibold ${on ? 'border-ink bg-ink text-white' : 'border-rule text-muted hover:text-ink'}`}>{text}</Link>
   )
   const base = `/teacher/course/${course.id}`
-  const none = !sp.from && !sp.to && !sp.year && !sp.range
+  const none = !sp.from && !sp.to && !sp.year && !sp.range && !chosen
 
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="font-[family-name:var(--font-display)] text-4xl leading-tight sm:text-5xl">{course.name}</h1>
-          <p className="mt-1 text-muted">{course.kind === 'lab' ? 'Lab' : 'Theory'} · {course.code}{course.room ? ` · Room ${course.room}` : ''} · {(course.teacher as unknown as { full_name: string } | null)?.full_name ?? 'no teacher'}</p>
+          <p className="mt-1 text-muted">{course.kind === 'lab' ? 'Lab' : 'Theory'} · {course.code}{course.room ? ` · Room ${course.room}` : ''}{courseTerm ? ` · ${courseTerm.name}` : ''} · {(course.teacher as unknown as { full_name: string } | null)?.full_name ?? 'no teacher'}</p>
         </div>
         <a href={`/api/export?course=${course.id}`} className="btn-secondary"><Icon name="download" size={15} />Download CSV</a>
       </div>
@@ -195,6 +199,7 @@ async function Report({ params, searchParams }: { params: Promise<{ id: string }
           {chip(base, 'All time', none)}
           {chip(`${base}?range=month`, 'This month', sp.range === 'month' && !sp.from && !sp.to && !sp.year)}
           {chip(`${base}?range=30`, 'Last 30 days', sp.range === '30' && !sp.from && !sp.to && !sp.year)}
+          {(termList ?? []).map((t) => chip(`${base}?term=${t.id}`, `${t.name}${courseTerm?.id === t.id ? ' ·  this course' : ''}`, chosen?.id === t.id && !sp.from && !sp.to))}
           {years.map((y) => chip(`${base}?year=${y}`, y, sp.year === y && !sp.from && !sp.to))}
         </div>
         <form method="get" action={base} className="flex flex-wrap items-end gap-3 text-sm">

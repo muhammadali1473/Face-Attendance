@@ -393,3 +393,18 @@ create policy "courses teacher update" on public.courses for update
 drop policy if exists "slots teacher write" on public.course_slots;
 create policy "slots teacher write" on public.course_slots for all
   using (public.teaches(course_id)) with check (public.teaches(course_id));
+
+-- Semesters / terms: a named period (e.g. "Fall 2026") with start and end dates. A course can belong to one term.
+create table if not exists public.terms (
+  id uuid primary key default gen_random_uuid(),
+  name text not null unique,
+  starts_on date not null,
+  ends_on date not null check (ends_on >= starts_on),
+  created_at timestamptz not null default now()
+);
+alter table public.terms enable row level security;
+drop policy if exists "terms read" on public.terms;
+create policy "terms read" on public.terms for select using (auth.uid() is not null);
+drop policy if exists "terms admin write" on public.terms;
+create policy "terms admin write" on public.terms for all using (public.is_admin()) with check (public.is_admin());
+alter table public.courses add column if not exists term_id uuid references public.terms(id) on delete set null;

@@ -6,7 +6,8 @@ import { createClient } from '@/lib/supabase/client'
 
 export type AdminUser = { id: string; name: string; roll: string | null; code: string | null; role: 'student' | 'teacher' | 'admin'; face: boolean }
 export type Slot = { id: string; weekday: number; start: string; minutes: number }
-export type AdminCourse = { id: string; code: string; name: string; kind: string; room: string | null; teacherId: string | null; students: string[]; slots: Slot[] }
+export type AdminTerm = { id: string; name: string; starts: string; ends: string }
+export type AdminCourse = { id: string; code: string; name: string; kind: string; room: string | null; teacherId: string | null; termId: string | null; students: string[]; slots: Slot[] }
 
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
 
@@ -14,17 +15,18 @@ const field = 'field'
 const btn = 'btn-secondary btn-sm'
 
 // The editable details of one course (teacher, category, room) with a visible Save button.
-function CourseFields({ course, teacherName, onSave }: { course: AdminCourse; teacherName: string; onSave: (v: { code: string; name: string; teacher: string; kind: string; room: string | null }) => Promise<boolean> }) {
+function CourseFields({ course, teacherName, terms, onSave }: { course: AdminCourse; teacherName: string; terms: AdminTerm[]; onSave: (v: { code: string; name: string; teacher: string; kind: string; room: string | null; termId: string | null }) => Promise<boolean> }) {
   const [code, setCode] = useState(course.code)
   const [name, setName] = useState(course.name)
   const [teacher, setTeacher] = useState(teacherName)
   const [kind, setKind] = useState(course.kind)
   const [room, setRoom] = useState(course.room ?? '')
+  const [termId, setTermId] = useState(course.termId ?? '')
   const [state, setState] = useState<'idle' | 'saving' | 'saved'>('idle')
   async function save(e: React.FormEvent) {
     e.preventDefault()
     setState('saving')
-    const ok = await onSave({ code: code.trim(), name: name.trim(), teacher, kind, room: room.trim() || null })
+    const ok = await onSave({ code: code.trim(), name: name.trim(), teacher, kind, room: room.trim() || null, termId: termId || null })
     setState(ok ? 'saved' : 'idle')
   }
   return (
@@ -43,6 +45,12 @@ function CourseFields({ course, teacherName, onSave }: { course: AdminCourse; te
           <option value="theory">Theory</option><option value="lab">Lab</option>
         </select>
       </label>
+      <label className="text-xs font-medium text-muted">Semester / term
+        <select className={`${field} mt-1 block`} value={termId} onChange={(e) => { setTermId(e.target.value); setState('idle') }}>
+          <option value="">No term</option>
+          {terms.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+        </select>
+      </label>
       <label className="text-xs font-medium text-muted">Room
         <input className={`${field} mt-1 block w-32`} placeholder="e.g. CS-3" value={room} onChange={(e) => { setRoom(e.target.value); setState('idle') }} />
       </label>
@@ -51,7 +59,7 @@ function CourseFields({ course, teacherName, onSave }: { course: AdminCourse; te
   )
 }
 
-export default function AdminPanel({ courses, users }: { courses: AdminCourse[]; users: AdminUser[] }) {
+export default function AdminPanel({ courses, users, terms }: { courses: AdminCourse[]; users: AdminUser[]; terms: AdminTerm[] }) {
   const router = useRouter()
   const supabase = createClient()
   const [error, setError] = useState<string | null>(null)
@@ -59,6 +67,10 @@ export default function AdminPanel({ courses, users }: { courses: AdminCourse[];
   const [name, setName] = useState('')
   const [teacher, setTeacher] = useState('')
   const [kind, setKind] = useState('theory')
+  const [newTermId, setNewTermId] = useState('')
+  const [termName, setTermName] = useState('')
+  const [termStart, setTermStart] = useState('')
+  const [termEnd, setTermEnd] = useState('')
   const [slotDay, setSlotDay] = useState('1')
   const [slotTime, setSlotTime] = useState('09:00')
   const [slotMinutes, setSlotMinutes] = useState('60')
@@ -118,6 +130,43 @@ export default function AdminPanel({ courses, users }: { courses: AdminCourse[];
       {error && <p role="alert" className="rounded-lg border border-[#b42a2a] bg-white p-3 text-sm font-medium text-[#b42a2a]">{error}</p>}
 
       <section>
+        <h2 className="mb-2 font-[family-name:var(--font-display)] text-2xl font-semibold">Semesters and terms</h2>
+        <p className="mb-3 text-sm text-muted">Name each semester with its start and end dates, then pick it on a course. Teachers can then view attendance for one semester at a time.</p>
+        <form
+          className="mb-3 flex flex-wrap items-end gap-2"
+          onSubmit={async (e) => {
+            e.preventDefault()
+            setError(null)
+            const n = termName.trim().replace(/\s+/g, ' ')
+            if (terms.some((t) => t.name.toLowerCase() === n.toLowerCase())) return setError(`A term named "${n}" already exists.`)
+            if (termEnd < termStart) return setError('The end date must be on or after the start date.')
+            const { error: err } = await supabase.from('terms').insert({ name: n, starts_on: termStart, ends_on: termEnd })
+            if (err) return setError(err.message)
+            setTermName('')
+            setTermStart('')
+            setTermEnd('')
+            router.refresh()
+          }}
+        >
+          <label className="text-sm font-medium">Name<input className={`${field} mt-1 block w-56`} value={termName} onChange={(e) => setTermName(e.target.value)} required maxLength={60} placeholder="Fall 2026 (Semester 5)" /></label>
+          <label className="text-sm font-medium">Starts<input type="date" className={`${field} mt-1 block`} value={termStart} onChange={(e) => setTermStart(e.target.value)} required /></label>
+          <label className="text-sm font-medium">Ends<input type="date" className={`${field} mt-1 block`} value={termEnd} onChange={(e) => setTermEnd(e.target.value)} required /></label>
+          <button className="btn-primary btn-sm">Save term</button>
+        </form>
+        {terms.length === 0 ? <p className="text-sm text-muted">No terms yet.</p> : (
+          <ul className="flex flex-wrap gap-2">
+            {terms.map((t) => (
+              <li key={t.id} className="flex items-center gap-2 rounded-full border border-rule bg-white px-3 py-1 text-sm">
+                <span className="font-semibold">{t.name}</span>
+                <span className="text-muted">{t.starts} to {t.ends} · {courses.filter((c) => c.termId === t.id).length} courses</span>
+                <button aria-label={`Delete ${t.name}`} className="btn-icon" onClick={() => window.confirm(`Delete the term "${t.name}"? Its courses stay, they just have no term.`) && run(supabase.from('terms').delete().eq('id', t.id))}>×</button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <section>
         <h2 className="mb-2 font-[family-name:var(--font-display)] text-2xl font-semibold">Courses</h2>
         <form
           className="mb-4 flex flex-wrap items-end gap-2"
@@ -128,7 +177,7 @@ export default function AdminPanel({ courses, users }: { courses: AdminCourse[];
             if (clash) return setError(`The code "${code.trim()}" is already used by ${clash.name}. Every course needs its own code, for example ${code.trim()}-T.`)
             const tid = await resolveTeacher(teacher)
             if (!tid) return
-            await run(supabase.from('courses').insert({ code, name, kind, teacher_id: tid }))
+            await run(supabase.from('courses').insert({ code, name, kind, teacher_id: tid, term_id: newTermId || null }))
             setCode('')
             setName('')
             setTeacher('')
@@ -142,6 +191,12 @@ export default function AdminPanel({ courses, users }: { courses: AdminCourse[];
           {teacher.trim() && !teachers.some((t) => t.name.toLowerCase() === teacher.trim().toLowerCase()) && <p className="basis-full text-xs text-muted">&ldquo;{teacher.trim()}&rdquo; is not in the list yet. It will be added as a new teacher when you add the course.</p>}
           <label className="text-sm font-medium">Category
             <select className={`${field} mt-1 block`} value={kind} onChange={(e) => setKind(e.target.value)}><option value="theory">Theory</option><option value="lab">Lab</option></select>
+          </label>
+          <label className="text-sm font-medium">Semester / term
+            <select className={`${field} mt-1 block`} value={newTermId} onChange={(e) => setNewTermId(e.target.value)}>
+              <option value="">No term</option>
+              {terms.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+            </select>
           </label>
           <button className="btn-primary btn-sm">Save new course</button>
         </form>
@@ -167,7 +222,8 @@ export default function AdminPanel({ courses, users }: { courses: AdminCourse[];
                   key={c.id}
                   course={c}
                   teacherName={c.teacherId ? nameOf(c.teacherId) : ''}
-                  onSave={async ({ code: newCode, name: newName, teacher: teacherText, kind, room }) => {
+                  terms={terms}
+                  onSave={async ({ code: newCode, name: newName, teacher: teacherText, kind, room, termId }) => {
                     setError(null)
                     const clash = courses.find((o) => o.id !== c.id && o.code.toLowerCase() === newCode.toLowerCase())
                     if (clash) { setError(`The code "${newCode}" is already used by ${clash.name}. Every course needs its own code.`); return false }
@@ -176,7 +232,7 @@ export default function AdminPanel({ courses, users }: { courses: AdminCourse[];
                     const unchanged = t === (c.teacherId ? nameOf(c.teacherId) : '')
                     const tid = unchanged ? c.teacherId : t ? await resolveTeacher(t) : null
                     if (t && !tid) return false
-                    const { error: err } = await supabase.from('courses').update({ code: newCode, name: newName, teacher_id: tid, kind, room }).eq('id', c.id)
+                    const { error: err } = await supabase.from('courses').update({ code: newCode, name: newName, teacher_id: tid, kind, room, term_id: termId }).eq('id', c.id)
                     if (err) { setError(err.message); return false }
                     router.refresh()
                     return true

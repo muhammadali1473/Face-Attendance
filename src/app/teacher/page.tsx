@@ -21,7 +21,7 @@ async function Classes(): Promise<React.ReactNode> {
   const supabase = await createClient()
   await closeOverdue(supabase)
 
-  let q = supabase.from('courses').select('id,code,name,kind,room,teacher:profiles!courses_teacher_id_fkey(full_name),course_slots(weekday,start_time,minutes),enrollments(count)').order('name')
+  let q = supabase.from('courses').select('id,code,name,kind,room,term:terms(name),teacher:profiles!courses_teacher_id_fkey(full_name),course_slots(weekday,start_time,minutes),enrollments(count)').order('name')
   if (v.role === 'teacher') q = q.eq('teacher_id', v.id)
   const [{ data: courses }, { data: open }] = await Promise.all([q, supabase.from('class_sessions').select('id,course_id,starts_at').eq('status', 'open')])
   const openByCourse = new Map((open ?? []).map((s) => [s.course_id, s]))
@@ -57,6 +57,7 @@ async function Classes(): Promise<React.ReactNode> {
                 <dt className="text-muted">Code</dt><dd>{c.code}</dd>
                 <dt className="text-muted">Students</dt><dd>{students}</dd>
                 <dt className="text-muted">Teacher</dt><dd>{(c.teacher as unknown as { full_name: string } | null)?.full_name ?? 'Not assigned'}</dd>
+                <dt className="text-muted">Term</dt><dd>{(c.term as unknown as { name: string } | null)?.name ?? 'Not set'}</dd>
                 <dt className="text-muted">Room</dt><dd>{c.room ?? 'Not set'}</dd>
                 <dt className="text-muted">Timetable</dt><dd>{slotsText(c.course_slots as unknown as { weekday: number; start_time: string; minutes: number }[]) || 'Not set'}</dd>
               </dl>

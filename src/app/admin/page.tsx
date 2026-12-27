@@ -4,7 +4,7 @@ import { redirect } from 'next/navigation'
 import { createClient } from '@/lib/supabase/server'
 import { getViewer, HOME } from '@/lib/roles'
 import { Icon, type IconName } from '@/components/Icon'
-import AdminPanel, { type AdminCourse, type AdminUser } from '@/components/AdminPanel'
+import AdminPanel, { type AdminCourse, type AdminTerm, type AdminUser } from '@/components/AdminPanel'
 import SectionNav from '@/components/SectionNav'
 import PageSkeleton from '@/components/PageSkeleton'
 import { closeOverdue } from '@/lib/sessions'
@@ -16,10 +16,11 @@ async function Dashboard(): Promise<React.ReactNode> {
   if (v.role !== 'admin') redirect(HOME[v.role])
   const supabase = await createClient()
   await closeOverdue(supabase)
-  const [{ data: courses }, { data: users }, { data: faces }, { count: sessions }, { count: marks }] = await Promise.all([
-    supabase.from('courses').select('id,code,name,kind,room,teacher_id,enrollments(student_id),course_slots(id,weekday,start_time,minutes)').order('code'),
+  const [{ data: courses }, { data: users }, { data: faces }, { data: termRows }, { count: sessions }, { count: marks }] = await Promise.all([
+    supabase.from('courses').select('id,code,name,kind,room,teacher_id,term_id,enrollments(student_id),course_slots(id,weekday,start_time,minutes)').order('code'),
     supabase.from('profiles').select('id,full_name,roll_no,role,student_code').order('full_name'),
     supabase.rpc('enrolled_faces'),
+    supabase.from('terms').select('id,name,starts_on,ends_on').order('starts_on', { ascending: false }),
     supabase.from('class_sessions').select('id', { count: 'exact', head: true }),
     supabase.from('attendance').select('id', { count: 'exact', head: true }),
   ])
@@ -32,9 +33,11 @@ async function Dashboard(): Promise<React.ReactNode> {
     kind: c.kind,
     room: c.room,
     teacherId: c.teacher_id,
+    termId: c.term_id,
     students: (c.enrollments as unknown as { student_id: string }[]).map((e) => e.student_id),
     slots: (c.course_slots as unknown as { id: string; weekday: number; start_time: string; minutes: number }[]).map((s) => ({ id: s.id, weekday: s.weekday, start: s.start_time.slice(0, 5), minutes: s.minutes })),
   }))
+  const terms: AdminTerm[] = (termRows ?? []).map((t) => ({ id: t.id, name: t.name, starts: t.starts_on, ends: t.ends_on }))
   const studentCount = people.filter((p) => p.role === 'student').length
 
   return (
@@ -47,7 +50,7 @@ async function Dashboard(): Promise<React.ReactNode> {
           </div>
         ))}
       </div>
-      <AdminPanel courses={list} users={people} />
+      <AdminPanel courses={list} users={people} terms={terms} />
     </div>
   )
 }
