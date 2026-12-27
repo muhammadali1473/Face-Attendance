@@ -9,9 +9,12 @@ import { STUDENT_PORTAL, TEACHER_SIGNUP } from '@/lib/features'
 
 const CAN_SIGN_UP = STUDENT_PORTAL || TEACHER_SIGNUP
 
-function withTimeout<T>(p: PromiseLike<T>, ms = 20000): Promise<T> {
+class TimedOut extends Error {}
+
+// Gives up after `ms`; onTimeout can cancel the request that is still running (an aborted fetch stops for real).
+function withTimeout<T>(p: PromiseLike<T>, ms = 20000, onTimeout?: () => void): Promise<T> {
   return new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error('timeout')), ms)
+    const t = setTimeout(() => { onTimeout?.(); reject(new TimedOut('timeout')) }, ms)
     Promise.resolve(p).then((v) => { clearTimeout(t); resolve(v) }, (e) => { clearTimeout(t); reject(e) })
   })
 }
@@ -35,20 +38,25 @@ function LoginForm() {
     e.preventDefault()
     setLoading(true)
     setError(null)
+    let step: 'signup' | 'signin' = 'signin'
     try {
       if (mode === 'signup') {
+        step = 'signup'
         setStage('Creating your account…')
+        const abort = new AbortController()
         const res = await withTimeout(fetch('/api/signup', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ email, password, fullName }),
-        }))
+          signal: abort.signal,
+        }), 20000, () => abort.abort())
         if (!res.ok) {
           setError((await res.json().catch(() => ({}))).error ?? 'Sign up failed')
           setLoading(false)
           return
         }
       }
+      step = 'signin'
       setStage(mode === 'signup' ? 'Signing you in…' : 'Signing in…')
       const { error: err } = await withTimeout(createClient().auth.signInWithPassword({ email, password }))
       if (err) {
@@ -56,15 +64,19 @@ function LoginForm() {
         setLoading(false)
         return
       }
-      setStage('Opening your classes…')
-      const next = params.get('next')
-      router.push(next && next.startsWith('/') && !next.startsWith('//') ? next : '/')
-      router.refresh()
-    } catch {
+    } catch (e) {
       // A hung or failed request must not leave the button stuck on "Please wait".
-      setError('This is taking too long. Check your connection and try again.')
+      const slow = e instanceof TimedOut || (e instanceof DOMException && e.name === 'AbortError')
+      setError(slow
+        ? step === 'signup' ? 'Creating the account is taking too long. It may have been created, so try signing in.' : 'Signing in is taking too long. Check your connection and try again.'
+        : 'Something went wrong. Check your connection and try again.')
       setLoading(false)
+      return
     }
+    setStage('Opening your classes…')
+    const next = params.get('next')
+    router.push(next && next.startsWith('/') && !next.startsWith('//') ? next : '/')
+    router.refresh()
   }
 
   const input = 'field mt-1.5 w-full'

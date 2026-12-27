@@ -52,6 +52,13 @@ export default function Kiosk({ sessionId, courseId, courseName, startsAt, close
   const bannerTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [students, setStudents] = useState<KioskStudent[]>(initialStudents)
   const studentsRef = useRef<KioskStudent[]>(initialStudents)
+  const addedRef = useRef(new Map<string, KioskStudent>())
+  // new props (after a refresh) win; people registered on this page stay until the server list includes them
+  useEffect(() => {
+    const extra = [...addedRef.current.values()].filter((a) => !initialStudents.some((x) => x.id === a.id))
+    studentsRef.current = [...initialStudents, ...extra]
+    setStudents(studentsRef.current)
+  }, [initialStudents])
   const [regOpen, setRegOpen] = useState(false)
   const [walkName, setWalkName] = useState('')
   const [walkRoll, setWalkRoll] = useState('')
@@ -122,15 +129,26 @@ export default function Kiosk({ sessionId, courseId, courseName, startsAt, close
   // A new person: save them with the name and roll number typed, enrol them, store their face, and mark them
   // present in this class straight away so they show on the list.
   async function submitWalkin(name: string, roll: string, samples: number[][]) {
-    const res = await fetch('/api/faces/walkin', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ fullName: name, rollNo: roll, courseId, descriptors: samples, consent: true }) })
-    const body = await res.json().catch(() => ({}))
+    let res: Response | null = null
+    let body: { error?: string; student?: { id: string; name: string; roll: string | null } } = {}
+    try {
+      res = await fetch('/api/faces/walkin', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ fullName: name, rollNo: roll, courseId, descriptors: samples, consent: true }) })
+      body = await res.json().catch(() => ({}))
+    } catch {
+      /* offline or dropped connection: handled below so the camera loop keeps running */
+    }
     regRef.current = null
     setRegStatus(null)
-    if (!res.ok) {
+    if (!res) {
+      setRegMessage('Could not reach the server. Check the connection and try again.')
+      return
+    }
+    if (!res.ok || !body.student) {
       setRegMessage(body.error ?? 'Could not register. Please try again.')
       return
     }
-    const st = body.student as { id: string; name: string; roll: string | null }
+    const st = body.student
+    addedRef.current.set(st.id, { id: st.id, name: st.name, roll: st.roll })
     studentsRef.current = [...studentsRef.current, { id: st.id, name: st.name, roll: st.roll }]
     setStudents(studentsRef.current)
     setWalkName('')
@@ -139,9 +157,14 @@ export default function Kiosk({ sessionId, courseId, courseName, startsAt, close
     setRegMessage(null)
     setRegOpen(false)
     const m = await supabase.rpc('mark_attendance', { p_session: sessionId, p_student: st.id, p_method: 'face', p_confidence: 0 })
-    if (m.error) setError(m.error.message)
-    else if (m.data === 'present' || m.data === 'late') setRec(st.id, { status: m.data as Status, marked_at: new Date().toISOString(), method: 'face' })
-    flash(`${st.name}${st.roll ? ` · ${st.roll}` : ''}: registered, ${m.data === 'late' ? 'late' : 'present'}`, STATUS_COLOR.present)
+    const who = `${st.name}${st.roll ? ` · ${st.roll}` : ''}`
+    if (m.error) {
+      setError(`${st.name} is registered but could not be marked: ${m.error.message}`)
+      flash(`${who}: registered, not marked`, STATUS_COLOR.absent)
+    } else if (m.data === 'present' || m.data === 'late') {
+      setRec(st.id, { status: m.data as Status, marked_at: new Date().toISOString(), method: 'face' })
+      flash(`${who}: registered, ${m.data}`, STATUS_COLOR[m.data as Status])
+    }
     await loadGallery()
   }
 
@@ -149,6 +172,7 @@ export default function Kiosk({ sessionId, courseId, courseName, startsAt, close
     if (walkName.trim().length < 2 || !ROLL.test(walkRoll.trim()) || !walkConsent) return
     setRegMessage(null)
     if (camera === 'off') await startCamera()
+    if (!running.current) return // the camera did not start; the error is already shown
     regRef.current = { samples: [], last: 0, name: walkName.trim().replace(/\s+/g, ' '), roll: walkRoll.trim().toUpperCase() }
     setRegStatus({ step: 0, hint: '' })
   }
@@ -373,13 +397,11 @@ export default function Kiosk({ sessionId, courseId, courseName, startsAt, close
                       <span className="flex items-center gap-1.5 text-muted"><Icon name="scan" size={15} />Not yet</span>
                     )
                   )}
-                  {!closed && (
                     <span role="group" aria-label={`Mark ${s.name}`} className="flex gap-1">
                       {(['present', 'late', 'absent'] as Status[]).map((st) => (
                         <button key={st} type="button" onClick={() => manual(s.id, st)} aria-pressed={r?.status === st} className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold capitalize ${r?.status === st ? 'text-white' : 'border-rule text-muted hover:text-ink'}`} style={r?.status === st ? { background: STATUS_COLOR[st], borderColor: STATUS_COLOR[st] } : undefined}>{st}</button>
                       ))}
                     </span>
-                  )}
                 </div>
               </li>
             )

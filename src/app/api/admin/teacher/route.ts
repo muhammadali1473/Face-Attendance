@@ -12,8 +12,10 @@ export async function POST(request: Request) {
   const name = typeof fullName === 'string' ? fullName.trim().replace(/\s+/g, ' ').slice(0, 80) : ''
   if (name.length < 2) return NextResponse.json({ error: 'Enter the teacher name.' }, { status: 400 })
   const db = createAdminClient()
-  const { data: same } = await db.from('profiles').select('id').in('role', ['teacher', 'admin']).ilike('full_name', name).limit(1)
-  if (same?.[0]) return NextResponse.json({ ok: true, id: same[0].id })
+  // same name as an existing teacher: reuse them (compared in code, so "%" and "_" in a name are never wildcards)
+  const { data: people } = await db.from('profiles').select('id, full_name').in('role', ['teacher', 'admin'])
+  const same = (people ?? []).find((p) => (p.full_name ?? '').trim().toLowerCase() === name.toLowerCase())
+  if (same) return NextResponse.json({ ok: true, id: same.id })
   const { data, error } = await db.auth.admin.createUser({
     email: `teacher-${randomUUID().slice(0, 12)}@teachers.attendance.local`,
     password: randomBytes(24).toString('base64url'),
@@ -21,6 +23,11 @@ export async function POST(request: Request) {
     user_metadata: { full_name: name },
   })
   if (error || !data.user) return NextResponse.json({ error: error?.message ?? 'Could not add the teacher.' }, { status: 500 })
-  await db.from('profiles').update({ role: 'teacher', full_name: name }).eq('id', data.user.id)
+  const { error: roleErr } = await db.from('profiles').update({ role: 'teacher', full_name: name }).eq('id', data.user.id)
+  if (roleErr) {
+    // do not leave a half-made account behind that is not a teacher
+    await db.auth.admin.deleteUser(data.user.id)
+    return NextResponse.json({ error: 'Could not add the teacher.' }, { status: 500 })
+  }
   return NextResponse.json({ ok: true, id: data.user.id })
 }

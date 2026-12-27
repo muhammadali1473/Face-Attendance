@@ -83,15 +83,15 @@ export default function AdminPanel({ courses, users }: { courses: AdminCourse[];
   }
   const groups = Object.values(byName).filter((g) => g.theory.length + g.labs.length > 0).sort((a, b) => a.title.localeCompare(b.title))
   const nameOf = (id: string) => users.find((u) => u.id === id)?.name ?? 'Unknown'
-  // Matches what was typed to one teacher: exact name first, then a name that contains the text (only if it is unique).
-  // A name that matches nobody is a new teacher, so it is added by name; a short text that fits several people is asked again.
+  // Matches what was typed to one teacher by exact name. Any other name is a new teacher and is added by name;
+  // if it only looks like an existing teacher ("Ali" next to "Ali Khan") the admin is asked before a new one is made.
   async function resolveTeacher(text: string): Promise<string | null> {
     const q = text.trim().toLowerCase()
     const exact = teachers.filter((t) => t.name.toLowerCase() === q)
     if (exact.length === 1) return exact[0].id
-    const part = teachers.filter((t) => t.name.toLowerCase().includes(q))
-    if (part.length === 1) return part[0].id
-    if (part.length > 1) { setError(`More than one teacher matches "${text.trim()}". Type the full name.`); return null }
+    if (exact.length > 1) { setError(`Two teachers are named "${text.trim()}". Rename one of them in People first.`); return null }
+    const similar = teachers.filter((t) => t.name.toLowerCase().includes(q))
+    if (similar.length > 0 && !window.confirm(`There is no teacher named "${text.trim()}". Add a new teacher with this name?\n\nSimilar: ${similar.map((t) => t.name).join(', ')}\n\nPress Cancel to pick one of them instead.`)) return null
     const res = await fetch('/api/admin/teacher', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ fullName: text }) })
     const body = await res.json().catch(() => ({}))
     if (!res.ok) { setError(body.error ?? 'Could not add the teacher'); return null }
@@ -139,7 +139,7 @@ export default function AdminPanel({ courses, users }: { courses: AdminCourse[];
           <label className="text-sm font-medium">Teacher
             <input className={`${field} mt-1 block w-52`} list="teacher-names" value={teacher} onChange={(e) => setTeacher(e.target.value)} required placeholder="Type a teacher name" autoComplete="off" />
           </label>
-          {teacher.trim() && !teachers.some((t) => t.name.toLowerCase().includes(teacher.trim().toLowerCase())) && <p className="basis-full text-xs text-muted">&ldquo;{teacher.trim()}&rdquo; is not in the list yet. It will be added as a new teacher when you add the course.</p>}
+          {teacher.trim() && !teachers.some((t) => t.name.toLowerCase() === teacher.trim().toLowerCase()) && <p className="basis-full text-xs text-muted">&ldquo;{teacher.trim()}&rdquo; is not in the list yet. It will be added as a new teacher when you add the course.</p>}
           <label className="text-sm font-medium">Category
             <select className={`${field} mt-1 block`} value={kind} onChange={(e) => setKind(e.target.value)}><option value="theory">Theory</option><option value="lab">Lab</option></select>
           </label>
@@ -172,7 +172,9 @@ export default function AdminPanel({ courses, users }: { courses: AdminCourse[];
                     const clash = courses.find((o) => o.id !== c.id && o.code.toLowerCase() === newCode.toLowerCase())
                     if (clash) { setError(`The code "${newCode}" is already used by ${clash.name}. Every course needs its own code.`); return false }
                     const t = teacherText.trim()
-                    const tid = t ? await resolveTeacher(t) : null
+                    // unchanged teacher box: keep the teacher the course already has, whatever the name looks like
+                    const unchanged = t === (c.teacherId ? nameOf(c.teacherId) : '')
+                    const tid = unchanged ? c.teacherId : t ? await resolveTeacher(t) : null
                     if (t && !tid) return false
                     const { error: err } = await supabase.from('courses').update({ code: newCode, name: newName, teacher_id: tid, kind, room }).eq('id', c.id)
                     if (err) { setError(err.message); return false }
