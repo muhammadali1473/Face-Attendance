@@ -24,9 +24,13 @@ export async function POST(request: Request) {
   if (known) {
     const faces = await allFaces()
     const own = faces.find((f) => f.id === known.id)
-    const other = findDuplicate(descriptors, faces, known.id)
-    if (other) return NextResponse.json({ error: `This face is already registered as ${other.name}.` }, { status: 409 })
-    if (own && !descriptors.some((d) => bestMatch(d, [own]))) return NextResponse.json({ error: 'This roll number belongs to a different person.' }, { status: 409 })
+    // a face that matches this roll number's own saved face is the same person, even if a stray duplicate profile also holds it
+    const sameAsOwn = !!own && descriptors.some((d) => bestMatch(d, [own]))
+    if (!sameAsOwn) {
+      const other = findDuplicate(descriptors, faces, known.id)
+      if (other) return NextResponse.json({ error: `This face is already registered as ${other.name}.` }, { status: 409 })
+      if (own) return NextResponse.json({ error: 'This roll number belongs to a different person.' }, { status: 409 })
+    }
     const { data: already } = await db.from('enrollments').select('student_id').eq('course_id', courseId).eq('student_id', known.id).maybeSingle()
     if (already) return NextResponse.json({ error: `${known.full_name} is already registered in this course.` }, { status: 409 })
     const { error: enrolErr } = await db.from('enrollments').insert({ course_id: courseId, student_id: known.id })
