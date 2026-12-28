@@ -15,10 +15,26 @@ export async function POST(request: Request) {
   const db = createAdminClient()
   // one face, one person: refuse a face that is already registered to somebody else on campus
   const dup = findDuplicate(descriptors, await allFaces(studentId), studentId)
-  if (dup) return NextResponse.json({ error: `This face is already registered to ${dup.name}.` }, { status: 409 })
+  if (dup) {
+    const { data: p } = await db.from('profiles').select('full_name,roll_no').eq('id', dup.id).maybeSingle()
+    return NextResponse.json({ error: `This face is already registered to ${dup.name}.`, existing: { id: dup.id, name: p?.full_name ?? dup.name, roll: p?.roll_no ?? null } }, { status: 409 })
+  }
 
   const now = new Date().toISOString()
   const { error } = await db.from('face_templates').upsert({ student_id: studentId, descriptors, consent_at: now, updated_at: now })
+  if (error) return NextResponse.json({ error: error.message }, { status: 500 })
+  return NextResponse.json({ ok: true })
+}
+
+// Remove only the saved face of a student (the person and their attendance stay), so the face can be registered again,
+// for example after a wrong or test registration.
+export async function DELETE(request: Request) {
+  const v = await teacherOrAdmin()
+  if (v instanceof NextResponse) return v
+  const { studentId } = await request.json().catch(() => ({}))
+  if (typeof studentId !== 'string') return NextResponse.json({ error: 'Bad request' }, { status: 400 })
+  if (!(await canManageStudent(v, studentId))) return NextResponse.json({ error: 'This student is not in one of your courses. Ask the administrator to remove their face.' }, { status: 403 })
+  const { error } = await createAdminClient().from('face_templates').delete().eq('student_id', studentId)
   if (error) return NextResponse.json({ error: error.message }, { status: 500 })
   return NextResponse.json({ ok: true })
 }

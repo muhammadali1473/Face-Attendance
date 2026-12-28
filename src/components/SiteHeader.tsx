@@ -1,12 +1,12 @@
 import Link from 'next/link'
 import { connection } from 'next/server'
-import { getViewer, HOME } from '@/lib/roles'
+import { getViewerSoft, HOME } from '@/lib/roles'
 import SignOutButton from '@/components/SignOutButton'
 import { Icon, Logo } from '@/components/Icon'
 
 export default async function SiteHeader() {
   await connection()
-  const v = await getViewer()
+  const v = await getViewerSoft()
   const label = v?.role === 'student' ? 'My attendance' : v?.role === 'teacher' ? 'My classes' : 'Administration'
   return (
     <header className="sticky top-0 z-30 mb-4 border-b border-rule bg-paper/90 backdrop-blur">
@@ -18,7 +18,7 @@ export default async function SiteHeader() {
       <nav className="flex items-center gap-2 text-sm sm:gap-3">
         {v ? (
           <>
-            <Link href={HOME[v.role]} className="btn-secondary btn-sm">{label}</Link>
+            {!v.needsMfa && <Link href={HOME[v.role]} className="btn-secondary btn-sm">{label}</Link>}
             <span className="hidden items-center gap-1.5 text-muted md:flex"><Icon name="user" size={15} />{v.name}</span>
             <SignOutButton />
           </>

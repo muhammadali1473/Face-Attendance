@@ -17,13 +17,13 @@ export default function StartClassButton({ courseId }: { courseId: string }) {
         onClick={async () => {
           setBusy(true)
           setError(null)
-          const { data, error: err } = await createClient().from('class_sessions').insert({ course_id: courseId }).select('id').single()
+          const { data, error: err } = await createClient().rpc('start_session', { p_course: courseId })
           if (err || !data) {
             setError(err?.message ?? 'Could not start the class')
             setBusy(false)
             return
           }
-          router.push(`/teacher/session/${data.id}`)
+          router.push(`/teacher/session/${data}`)
         }}
       >
         <Icon name="play" size={14} />

@@ -1,8 +1,9 @@
 import { cache } from 'react'
+import { redirect } from 'next/navigation'
 import { createClient } from '@/lib/supabase/server'
 
 export type Role = 'student' | 'teacher' | 'admin'
-export type Viewer = { id: string; email: string; name: string; role: Role; code: string | null; roll: string | null }
+export type Viewer = { id: string; email: string; name: string; role: Role; code: string | null; roll: string | null; needsMfa: boolean }
 
 // Profiles are remembered for a minute so a page does not pay for a database round trip on every load.
 // Anything that changes data (API routes) asks for a fresh read instead.
@@ -21,17 +22,27 @@ async function loadViewer(allowCached: boolean): Promise<Viewer | null> {
   }
   const data = hit.row
   const email = typeof claims.email === 'string' ? claims.email : ''
-  return { id: claims.sub, email, name: data?.full_name ?? email ?? 'User', role: (data?.role as Role) ?? 'student', code: data?.student_code ?? null, roll: data?.roll_no ?? null }
+  const role = (data?.role as Role) ?? 'student'
+  // admins must have passed the authenticator-app step (aal2) in this session
+  const needsMfa = role === 'admin' && (claims as { aal?: string }).aal !== 'aal2'
+  return { id: claims.sub, email, name: data?.full_name ?? email ?? 'User', role, code: data?.student_code ?? null, roll: data?.roll_no ?? null, needsMfa }
 }
 
-// The signed-in user with their role, or null. The token is checked locally and the result is
-// shared by the header and the page within one request.
-export const getViewer = cache(() => loadViewer(true))
+// The signed-in user with their role, or null, with no second-step redirect. The token is checked locally and the
+// result is shared by the header and the page within one request. Only the header and the /mfa page use this.
+export const getViewerSoft = cache(() => loadViewer(true))
+
+// The signed-in user for a page. An admin who has not completed the second step is sent to /mfa first.
+export async function getViewer(): Promise<Viewer | null> {
+  const v = await getViewerSoft()
+  if (v?.needsMfa) redirect('/mfa')
+  return v
+}
 
 // The viewer if their role is allowed, otherwise null. Admins may do anything a teacher can.
 export async function requireRole(...allowed: Role[]): Promise<Viewer | null> {
   const v = await loadViewer(false)
-  if (!v) return null
+  if (!v || v.needsMfa) return null // an admin without the second step is refused everywhere
   if (allowed.includes(v.role) || (v.role === 'admin' && allowed.includes('teacher'))) return v
   return null
 }

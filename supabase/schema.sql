@@ -23,9 +23,14 @@ drop trigger if exists on_auth_user_created on auth.users;
 create trigger on_auth_user_created after insert on auth.users
   for each row execute function public.handle_new_user();
 
+-- Admin rights need the second step: once an admin has a verified authenticator app, a session that only used the
+-- password (aal1) is NOT an admin, even if it calls the database API directly. An admin who has not enrolled yet is
+-- not locked out; the app sends them to /mfa to enroll.
 create or replace function public.is_admin() returns boolean
 language sql stable security definer set search_path = public as $$
-  select exists(select 1 from public.profiles where id = auth.uid() and role = 'admin');
+  select exists(select 1 from public.profiles where id = auth.uid() and role = 'admin')
+    and (coalesce(auth.jwt() ->> 'aal', '') = 'aal2'
+      or not exists (select 1 from auth.mfa_factors where user_id = auth.uid() and factor_type = 'totp' and status = 'verified'));
 $$;
 
 create table if not exists public.courses (
@@ -484,3 +489,131 @@ alter table public.login_attempts enable row level security;
 drop policy if exists "login attempts admin read" on public.login_attempts;
 create policy "login attempts admin read" on public.login_attempts for select using (public.is_admin());
 revoke insert, update, delete, truncate on public.login_attempts from anon, authenticated;
+
+-- ---------------------------------------------------------------------------
+-- One class per course per day, and a face scan can fix a wrong "absent"
+-- ---------------------------------------------------------------------------
+-- Classes started by hand had no day, so the timetable class and a hand-started class (or two hand-started ones)
+-- could both exist for the same day. Give every class its day, merge the existing duplicates into one, then forbid more.
+update public.class_sessions set day = (starts_at at time zone 'Asia/Karachi')::date where day is null;
+
+do $$
+declare r record;
+begin
+  for r in
+    select course_id, day,
+      (array_agg(id order by (status = 'open') desc, (select count(*) from public.attendance a where a.session_id = cs.id) desc, starts_at))[1] as keep
+    from public.class_sessions cs group by course_id, day having count(*) > 1
+  loop
+    -- the best mark of each student across the duplicates (present/late beat absent) goes into the class we keep
+    insert into public.attendance(session_id, student_id, status, marked_at, method, confidence, note)
+    select distinct on (a.student_id) r.keep, a.student_id, a.status, a.marked_at, a.method, a.confidence, a.note
+    from public.attendance a join public.class_sessions s on s.id = a.session_id
+    where s.course_id = r.course_id and s.day = r.day and s.id <> r.keep
+    order by a.student_id, (a.status = 'absent'), a.marked_at
+    on conflict (session_id, student_id) do update
+      set status = excluded.status, marked_at = excluded.marked_at, method = excluded.method, confidence = excluded.confidence, note = excluded.note
+      where public.attendance.status = 'absent' and excluded.status <> 'absent';
+    delete from public.class_sessions where course_id = r.course_id and day = r.day and id <> r.keep;
+  end loop;
+end $$;
+
+create or replace function public.set_session_day() returns trigger
+language plpgsql as $$
+begin
+  if new.day is null then new.day := (new.starts_at at time zone 'Asia/Karachi')::date; end if;
+  return new;
+end $$;
+drop trigger if exists class_sessions_day on public.class_sessions;
+create trigger class_sessions_day before insert on public.class_sessions
+  for each row execute function public.set_session_day();
+create unique index if not exists class_sessions_course_day_key on public.class_sessions(course_id, day);
+
+-- Start (or resume) today's class for a course. There is only ever one per day: if it exists it is returned, and if it was
+-- closed by mistake before its end time it is opened again. Teachers no longer insert classes directly.
+create or replace function public.start_session(p_course uuid) returns uuid
+language plpgsql security definer set search_path = public as $$
+declare v_day date := (now() at time zone 'Asia/Karachi')::date; s record; v_id uuid;
+begin
+  if auth.uid() is null or not (public.teaches(p_course) or public.is_admin()) then raise exception 'not allowed'; end if;
+  select * into s from public.class_sessions where course_id = p_course and day = v_day;
+  if found then
+    if s.status = 'closed' and s.ends_at > now() then
+      delete from public.attendance where session_id = s.id and method = 'auto' and status = 'absent';
+      update public.class_sessions set status = 'open', closed_at = null where id = s.id;
+    end if;
+    return s.id;
+  end if;
+  insert into public.class_sessions(course_id, day) values (p_course, v_day)
+    on conflict (course_id, day) do nothing returning id into v_id;
+  if v_id is null then select id into v_id from public.class_sessions where course_id = p_course and day = v_day; end if;
+  return v_id;
+end $$;
+revoke execute on function public.start_session(uuid) from public, anon;
+grant execute on function public.start_session(uuid) to authenticated;
+drop policy if exists "sessions teacher insert" on public.class_sessions;
+
+-- The timetable opens a class only if the course has none today (a hand-started one counts).
+create or replace function public.sync_sessions() returns int
+language plpgsql security definer set search_path = public as $$
+declare
+  r record; n int := 0;
+  local_now timestamp := now() at time zone 'Asia/Karachi';
+  v_day date := (now() at time zone 'Asia/Karachi')::date;
+  v_start timestamptz;
+begin
+  if auth.uid() is null then raise exception 'not allowed'; end if;
+  perform public.close_overdue_sessions();
+  for r in
+    select s.id, s.course_id, s.start_time, s.minutes
+    from public.course_slots s join public.courses c on c.id = s.course_id
+    where s.weekday = extract(dow from local_now)::int and (public.is_admin() or c.teacher_id = auth.uid())
+    order by s.start_time
+  loop
+    v_start := (v_day + r.start_time) at time zone 'Asia/Karachi';
+    if now() >= v_start - interval '10 minutes' and now() < v_start + make_interval(mins => r.minutes) then
+      insert into public.class_sessions(course_id, starts_at, ends_at, slot_id, auto, day)
+      values (r.course_id, v_start, v_start + make_interval(mins => r.minutes), r.id, true, v_day)
+      on conflict do nothing;
+      if found then n := n + 1; end if;
+    end if;
+  end loop;
+  return n;
+end $$;
+
+-- A face scan may turn an "absent" into present or late (the person is standing in front of the camera). It never
+-- overwrites a present or late mark. Manual marks still win any time.
+create or replace function public.mark_attendance(
+  p_session uuid, p_student uuid, p_method text default 'face',
+  p_status text default null, p_confidence numeric default null, p_note text default null)
+returns text
+language plpgsql security definer set search_path = public as $$
+declare s record; v_status text; v_rows int;
+begin
+  select * into s from public.class_sessions where id = p_session;
+  if not found then raise exception 'no such class'; end if;
+  if not (public.teaches(s.course_id) or public.is_admin()) then raise exception 'not allowed'; end if;
+  if not exists(select 1 from public.enrollments where course_id = s.course_id and student_id = p_student) then
+    raise exception 'student is not enrolled in this course';
+  end if;
+
+  if p_method = 'manual' then
+    if p_status not in ('present','late','absent') then raise exception 'bad status'; end if;
+    insert into public.attendance(session_id, student_id, status, method, note)
+    values (p_session, p_student, p_status, 'manual', p_note)
+    on conflict (session_id, student_id)
+    do update set status = excluded.status, method = 'manual', note = excluded.note, marked_at = now();
+    return p_status;
+  end if;
+
+  if s.status <> 'open' then raise exception 'class is closed'; end if;
+  v_status := case when now() > s.starts_at + make_interval(mins => public.setting_int('late_after_minutes', 15)) then 'late' else 'present' end;
+  insert into public.attendance(session_id, student_id, status, method, confidence)
+  values (p_session, p_student, v_status, 'face', p_confidence)
+  on conflict (session_id, student_id) do update
+    set status = excluded.status, method = 'face', confidence = excluded.confidence, note = null, marked_at = now()
+    where public.attendance.status = 'absent';
+  get diagnostics v_rows = row_count;
+  if v_rows = 0 then return 'already'; end if;
+  return v_status;
+end $$;

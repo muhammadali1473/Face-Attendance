@@ -65,7 +65,12 @@ export default function Kiosk({ sessionId, courseId, courseName, startsAt, close
   const [walkConsent, setWalkConsent] = useState(false)
   const [regStatus, setRegStatus] = useState<{ step: number; hint: string } | null>(null)
   const [regMessage, setRegMessage] = useState<string | null>(null)
-  const regRef = useRef<{ samples: number[][]; last: number; name: string; roll: string } | null>(null)
+  const regRef = useRef<{ samples: number[][]; last: number; name: string; roll: string; studentId?: string } | null>(null)
+  // a student already on the list whose face is being registered (or registered again)
+  const [regTarget, setRegTarget] = useState<KioskStudent | null>(null)
+  const [faceIds, setFaceIds] = useState<Set<string>>(new Set())
+  // the face being registered already belongs to someone: offer to put that person on this course
+  const [existing, setExisting] = useState<{ id: string; name: string; roll: string | null } | null>(null)
 
   const setRec = useCallback((id: string, rec: Rec) => {
     recordsRef.current = { ...recordsRef.current, [id]: rec }
@@ -124,13 +129,21 @@ export default function Kiosk({ sessionId, courseId, courseName, startsAt, close
     if (g.error) return
     gallery.current = (g.data ?? []).map((r: { student_id: string; full_name: string; descriptors: number[][] }) => ({ id: r.student_id, name: r.full_name, descriptors: r.descriptors }))
     setEnrolled(gallery.current.length)
+    setFaceIds(new Set(gallery.current.map((x) => x.id)))
   }
+
+  // who already has a face saved, shown on the list before the camera is even started
+  useEffect(() => {
+    const t = setTimeout(() => void loadGallery(), 0)
+    return () => clearTimeout(t)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // A new person: save them with the name and roll number typed, enrol them, store their face, and mark them
   // present in this class straight away so they show on the list.
   async function submitWalkin(name: string, roll: string, samples: number[][]) {
     let res: Response | null = null
-    let body: { error?: string; student?: { id: string; name: string; roll: string | null } } = {}
+    let body: { error?: string; student?: { id: string; name: string; roll: string | null }; existing?: { id: string; name: string; roll: string | null } } = {}
     try {
       res = await fetch('/api/faces/walkin', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ fullName: name, rollNo: roll, courseId, descriptors: samples, consent: true }) })
       body = await res.json().catch(() => ({}))
@@ -145,6 +158,7 @@ export default function Kiosk({ sessionId, courseId, courseName, startsAt, close
     }
     if (!res.ok || !body.student) {
       setRegMessage(body.error ?? 'Could not register. Please try again.')
+      setExisting(body.existing ?? null)
       return
     }
     const st = body.student
@@ -168,12 +182,96 @@ export default function Kiosk({ sessionId, courseId, courseName, startsAt, close
     await loadGallery()
   }
 
-  async function startRegistration() {
-    if (walkName.trim().length < 2 || !ROLL.test(walkRoll.trim()) || !walkConsent) return
+  // Register (or register again) the face of a student who is already on the list. Standing at the camera proves
+  // they are here, so a still-open class marks them present (this also fixes a wrong "absent").
+  async function submitFace(id: string, name: string, samples: number[][]) {
+    let res: Response | null = null
+    let body: { error?: string; existing?: { id: string; name: string; roll: string | null } } = {}
+    try {
+      res = await fetch('/api/faces/register', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ studentId: id, descriptors: samples, consent: true }) })
+      body = await res.json().catch(() => ({}))
+    } catch {
+      /* offline: handled below */
+    }
+    regRef.current = null
+    setRegStatus(null)
+    if (!res) {
+      setRegMessage('Could not reach the server. Check the connection and try again.')
+      return
+    }
+    if (!res.ok) {
+      setRegMessage(body.error ?? 'Could not register. Please try again.')
+      setExisting(body.existing ?? null)
+      return
+    }
+    setWalkConsent(false)
     setRegMessage(null)
+    setRegOpen(false)
+    setRegTarget(null)
+    await loadGallery()
+    if (closed) return flash(`${name}: face registered`, STATUS_COLOR.present)
+    const m = await supabase.rpc('mark_attendance', { p_session: sessionId, p_student: id, p_method: 'face', p_confidence: 0 })
+    if (!m.error && (m.data === 'present' || m.data === 'late')) {
+      setRec(id, { status: m.data as Status, marked_at: new Date().toISOString(), method: 'face' })
+      flash(`${name}: face registered, ${m.data}`, STATUS_COLOR[m.data as Status])
+    } else flash(`${name}: face registered`, STATUS_COLOR.present)
+  }
+
+  function openRegister(s: KioskStudent | null) {
+    setRegTarget(s)
+    setRegOpen(true)
+    setRegMessage(null)
+    setExisting(null)
+    setWalkConsent(false)
+  }
+
+  // Delete a saved face (the person and their marks stay) so it can be registered again.
+  async function removeFace(p: { id: string; name: string }) {
+    if (!window.confirm(`Remove the saved face of ${p.name}? They stay on the list and can register their face again.`)) return
+    const res = await fetch('/api/faces/register', { method: 'DELETE', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ studentId: p.id }) })
+    const body = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      setRegMessage(body.error ?? 'Could not remove the face.')
+      return
+    }
+    setExisting(null)
+    setRegMessage(`${p.name}'s saved face was removed. You can register this face now.`)
+    flash(`${p.name}: face removed`, STATUS_COLOR.late)
+    await loadGallery()
+  }
+
+  // the face belongs to somebody already known: put that person on this course instead of making a second one
+  async function addExisting(p: { id: string; name: string; roll: string | null }) {
+    const res = await fetch('/api/enrollments', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ studentId: p.id, courseId }) })
+    const body = await res.json().catch(() => ({}))
+    if (!res.ok && res.status !== 409) {
+      setRegMessage(body.error ?? 'Could not add them to this course.')
+      return
+    }
+    if (!studentsRef.current.some((x) => x.id === p.id)) {
+      addedRef.current.set(p.id, p)
+      studentsRef.current = [...studentsRef.current, p]
+      setStudents(studentsRef.current)
+    }
+    setExisting(null)
+    setRegMessage(null)
+    setRegOpen(false)
+    setWalkName('')
+    setWalkRoll('')
+    setWalkConsent(false)
+    flash(`${p.name}: added to this course`, STATUS_COLOR.present)
+    await loadGallery()
+  }
+
+  async function startRegistration() {
+    if (!walkConsent || (!regTarget && (walkName.trim().length < 2 || !ROLL.test(walkRoll.trim())))) return
+    setRegMessage(null)
+    setExisting(null)
     if (camera === 'off') await startCamera()
     if (!running.current) return // the camera did not start; the error is already shown
-    regRef.current = { samples: [], last: 0, name: walkName.trim().replace(/\s+/g, ' '), roll: walkRoll.trim().toUpperCase() }
+    regRef.current = regTarget
+      ? { samples: [], last: 0, name: regTarget.name, roll: '', studentId: regTarget.id }
+      : { samples: [], last: 0, name: walkName.trim().replace(/\s+/g, ' '), roll: walkRoll.trim().toUpperCase() }
     setRegStatus({ step: 0, hint: '' })
   }
 
@@ -185,6 +283,7 @@ export default function Kiosk({ sessionId, courseId, courseName, startsAt, close
       if (g.error) throw g.error
       gallery.current = (g.data ?? []).map((r: { student_id: string; full_name: string; descriptors: number[][] }) => ({ id: r.student_id, name: r.full_name, descriptors: r.descriptors }))
       setEnrolled(gallery.current.length)
+      setFaceIds(new Set(gallery.current.map((x) => x.id)))
       const v = video.current!
       stream.current = await openCamera(v)
       setRatio(v.videoWidth / v.videoHeight)
@@ -220,7 +319,8 @@ export default function Kiosk({ sessionId, courseId, courseName, startsAt, close
               if (reg.samples.length >= SAMPLES) {
                 const done = { ...reg }
                 regRef.current = null
-                await submitWalkin(done.name, done.roll, done.samples)
+                if (done.studentId) await submitFace(done.studentId, done.name, done.samples)
+                else await submitWalkin(done.name, done.roll, done.samples)
               }
             }
           }
@@ -356,26 +456,32 @@ export default function Kiosk({ sessionId, courseId, courseName, startsAt, close
           <div role="status" className={`mt-3 rounded-xl border bg-white p-4 text-sm ${unknown || students.length === 0 ? 'border-[#c98a0b]' : 'border-rule'}`}>
             {(unknown || students.length === 0) && <p className="font-semibold">{students.length === 0 ? 'No students on this course yet.' : 'This face is not registered yet.'}</p>}
             <p className="mt-1 text-muted">Register a new student here. They are saved, added to this course and marked present straight away.</p>
-            <button type="button" onClick={() => setRegOpen(true)} className="btn-primary btn-sm mt-3"><Icon name="scan" size={14} />Register a student</button>
+            <button type="button" onClick={() => openRegister(null)} className="btn-primary btn-sm mt-3"><Icon name="scan" size={14} />Register a student</button>
           </div>
         )}
         {!closed && (regOpen || regStatus) && (
           <div className="card mt-3 space-y-3 p-4" role="dialog" aria-label="Register a student">
-            <p className="font-[family-name:var(--font-display)] text-xl leading-tight">Register a student</p>
-            <div className="grid gap-2 sm:grid-cols-2">
+            <p className="font-[family-name:var(--font-display)] text-xl leading-tight">{regTarget ? `Register face: ${regTarget.name}` : 'Register a student'}</p>
+            {!regTarget && <div className="grid gap-2 sm:grid-cols-2">
               <input className="field w-full" placeholder="Full name" aria-label="Full name" value={walkName} onChange={(e) => setWalkName(e.target.value)} disabled={!!regStatus} />
               <input className="field w-full" placeholder="Roll number, e.g. 24MDB-CS612" aria-label="Roll number" value={walkRoll} onChange={(e) => setWalkRoll(e.target.value)} disabled={!!regStatus} />
-            </div>
+            </div>}
             <label className="flex items-start gap-2 text-sm">
               <input type="checkbox" className="mt-1" checked={walkConsent} onChange={(e) => setWalkConsent(e.target.checked)} disabled={!!regStatus} />
               <span>I agree to have this face turned into numbers for attendance. No photo is saved.</span>
             </label>
             <div className="flex flex-wrap items-center gap-3">
-              <button disabled={!!regStatus || camera === 'loading' || walkName.trim().length < 2 || !ROLL.test(walkRoll.trim()) || !walkConsent} onClick={startRegistration} className="btn-primary btn-sm"><Icon name="scan" size={14} />{regStatus ? 'Scanning…' : 'Register and mark present'}</button>
-              {!regStatus && <button type="button" onClick={() => { setRegOpen(false); setRegMessage(null) }} className="btn-link">Cancel</button>}
+              <button disabled={!!regStatus || camera === 'loading' || !walkConsent || (!regTarget && (walkName.trim().length < 2 || !ROLL.test(walkRoll.trim())))} onClick={startRegistration} className="btn-primary btn-sm"><Icon name="scan" size={14} />{regStatus ? 'Scanning…' : regTarget ? 'Scan face and mark present' : 'Register and mark present'}</button>
+              {!regStatus && <button type="button" onClick={() => { setRegOpen(false); setRegTarget(null); setRegMessage(null); setExisting(null) }} className="btn-link">Cancel</button>}
             </div>
             <p className="text-xs text-muted">The camera starts and asks for {SAMPLES} head positions. It takes about 15 seconds.</p>
             {regMessage && <p role="alert" className="text-sm font-medium text-[#b42a2a]">{regMessage}</p>}
+            {existing && !regStatus && (
+              <div className="flex flex-wrap gap-2">
+                <button type="button" onClick={() => void addExisting(existing)} className="btn-secondary btn-sm"><Icon name="plus" size={14} />Add {existing.name} to this course</button>
+                <button type="button" onClick={() => void removeFace(existing)} className="btn-secondary btn-sm"><Icon name="x" size={14} />Remove {existing.name}&apos;s saved face</button>
+              </div>
+            )}
           </div>
         )}
         <ul className="mt-3 divide-y divide-rule border-y border-rule">
@@ -386,6 +492,8 @@ export default function Kiosk({ sessionId, courseId, courseName, startsAt, close
                 <div>
                   <p className="font-semibold leading-tight">{s.name}</p>
                   <p className="text-xs text-muted">{s.roll ?? ''}</p>
+                  {!closed && <button type="button" disabled={!!regStatus} onClick={() => openRegister(s)} className="btn-link text-xs">{faceIds.has(s.id) ? 'Register face again' : 'Register face'}</button>}
+                  {!closed && faceIds.has(s.id) && <button type="button" disabled={!!regStatus} onClick={() => void removeFace(s)} className="btn-link is-danger ml-3 text-xs">Remove face</button>}
                 </div>
                 <div className="flex items-center gap-2 text-sm">
                   {r ? (

@@ -29,7 +29,7 @@ async function Session({ params }: { params: Promise<{ id: string }> }): Promise
   const course = session.courses as unknown as { name: string }
 
   return (
-    <Kiosk sessionId={id} courseId={session.course_id} courseName={course.name} startsAt={session.starts_at} closed={session.status === 'closed'} students={students} initial={initial} />
+    <Kiosk key={id} sessionId={id} courseId={session.course_id} courseName={course.name} startsAt={session.starts_at} closed={session.status === 'closed'} students={students} initial={initial} />
   )
 }
 

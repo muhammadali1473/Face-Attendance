@@ -9,6 +9,7 @@ import { Icon } from '@/components/Icon'
 import { clock, dayKey, isDayKey, longDate, shiftDay, STATUS_COLOR, tally, todayKey, type Status } from '@/lib/stats'
 import PageSkeleton from '@/components/PageSkeleton'
 import StartClassButton from '@/components/StartClassButton'
+import AutoRefresh from '@/components/AutoRefresh'
 import { closeOverdue } from '@/lib/sessions'
 
 type SP = { from?: string; to?: string; year?: string; range?: string; term?: string }
@@ -142,6 +143,7 @@ async function Report({ params, searchParams }: { params: Promise<{ id: string }
 
   return (
     <div className="space-y-6">
+      <AutoRefresh />
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="font-[family-name:var(--font-display)] text-4xl leading-tight sm:text-5xl">{course.name}</h1>

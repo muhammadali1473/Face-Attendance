@@ -42,6 +42,8 @@ export default function AutoKiosk({ defaultBlink = true }: { defaultBlink?: bool
   const [activeId, setActiveId] = useState<string | null>(null)
   const [roster, setRoster] = useState<Student[]>([])
   const [records, setRecords] = useState<Record<string, Rec>>({})
+  // which class the roster and marks above belong to; until the new class has loaded nothing from the old one is shown
+  const [loadedFor, setLoadedFor] = useState<string | null>(null)
   const [camera, setCamera] = useState<'off' | 'loading' | 'on'>('off')
   const [requireBlink, setRequireBlink] = useState(defaultBlink)
   const [banner, setBanner] = useState<Banner | null>(null)
@@ -79,8 +81,8 @@ export default function AutoKiosk({ defaultBlink = true }: { defaultBlink?: bool
 
   useEffect(() => {
     activeRef.current = activeId
-    rosterRef.current = active ? roster : []
-    recordsRef.current = records
+    rosterRef.current = active && loadedFor === active.id ? roster : []
+    recordsRef.current = active && loadedFor === active.id ? records : {}
   })
 
   const flash = useCallback((b: Banner) => {
@@ -153,16 +155,20 @@ export default function AutoKiosk({ defaultBlink = true }: { defaultBlink?: bool
   }, [supabase, sync, loadGallery])
 
   // load roster, records and face gallery for the running class
+  const activeSession = active?.id ?? null
+  const activeCourse = active?.course_id ?? null
   useEffect(() => {
-    if (!active) {
+    if (!activeSession || !activeCourse) {
       recordsRef.current = {}
       return
     }
     let cancelled = false
+    // drop the previous class's marks and roster first, so nobody shows as present in a class they have not been scanned in
+    recordsRef.current = {}
     ;(async () => {
       const [r, a] = await Promise.all([
-        supabase.from('enrollments').select('profiles(id,full_name,roll_no,student_code)').eq('course_id', active.course_id),
-        supabase.from('attendance').select('student_id,status,marked_at,method').eq('session_id', active.id),
+        supabase.from('enrollments').select('profiles(id,full_name,roll_no,student_code)').eq('course_id', activeCourse),
+        supabase.from('attendance').select('student_id,status,marked_at,method').eq('session_id', activeSession),
       ])
       if (cancelled) return
       setRoster(
@@ -173,11 +179,12 @@ export default function AutoKiosk({ defaultBlink = true }: { defaultBlink?: bool
       )
       recordsRef.current = Object.fromEntries((a.data ?? []).map((x) => [x.student_id, { status: x.status as Status, marked_at: x.marked_at, method: x.method }]))
       setRecords(recordsRef.current)
+      setLoadedFor(activeSession)
     })()
     return () => {
       cancelled = true
     }
-  }, [supabase, active])
+  }, [supabase, activeSession, activeCourse])
 
   // live roster
   useEffect(() => {
@@ -459,7 +466,7 @@ export default function AutoKiosk({ defaultBlink = true }: { defaultBlink?: bool
   async function startNow() {
     if (!regCourse) return
     setError(null)
-    const { error: err } = await supabase.from('class_sessions').insert({ course_id: regCourse })
+    const { error: err } = await supabase.rpc('start_session', { p_course: regCourse })
     if (err) return setError(err.message)
     await sync()
   }
@@ -521,8 +528,9 @@ export default function AutoKiosk({ defaultBlink = true }: { defaultBlink?: bool
     if (active && active.course_id === regCourse) setRoster((r) => [...r, { id: body.student.id, name: body.student.name, roll: body.student.roll, code: null }])
   }
 
-  const shownRecords = useMemo<Record<string, Rec>>(() => (active ? records : {}), [active, records])
-  const shownRoster = useMemo<Student[]>(() => (active ? roster : []), [active, roster])
+  const fresh = !!active && loadedFor === active.id
+  const shownRecords = useMemo<Record<string, Rec>>(() => (fresh ? records : {}), [fresh, records])
+  const shownRoster = useMemo<Student[]>(() => (fresh ? roster : []), [fresh, roster])
   const counts = useMemo(() => {
     const v = Object.values(shownRecords)
     return { present: v.filter((r) => r.status === 'present').length, late: v.filter((r) => r.status === 'late').length, absent: v.filter((r) => r.status === 'absent').length }
@@ -578,7 +586,7 @@ export default function AutoKiosk({ defaultBlink = true }: { defaultBlink?: bool
         {walkOpen && !registering && camera === 'on' && (
           <div className="card mt-3 space-y-3 border-brass p-4" role="dialog" aria-label="New face">
             <p className="font-[family-name:var(--font-display)] text-2xl leading-tight">New face. Who are you?</p>
-            <p className="text-sm text-muted">Type your name once. The camera will remember you, give you a unique code, add you to all of this teacher&apos;s classes, and mark you present. From the next class you are marked automatically.</p>
+            <p className="text-sm text-muted">Type your name once. The camera will remember you, give you a unique code, add you to this class, and mark you present. From the next class you are marked automatically.</p>
             {!active && (
               <div className="rounded-lg border border-[#c98a0b] bg-white p-3 text-sm">
                 <p className="font-medium">No class is running, so you won&apos;t be marked present yet.</p>
