@@ -261,6 +261,13 @@ export default function Kiosk({ sessionId, courseId, courseName, startsAt, close
     setWalkConsent(false)
     flash(`${p.name}: added to this course`, STATUS_COLOR.present)
     await loadGallery()
+    // they are standing at the camera, so a class that is still open marks them present and they show on the sheet
+    if (closed) return
+    const m = await supabase.rpc('mark_attendance', { p_session: sessionId, p_student: p.id, p_method: 'face', p_confidence: 0 })
+    if (!m.error && (m.data === 'present' || m.data === 'late')) {
+      setRec(p.id, { status: m.data as Status, marked_at: new Date().toISOString(), method: 'face' })
+      flash(`${p.name}: added to this course, ${m.data}`, STATUS_COLOR[m.data as Status])
+    }
   }
 
   async function startRegistration() {
