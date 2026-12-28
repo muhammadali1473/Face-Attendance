@@ -29,10 +29,10 @@ export function validDescriptors(x: unknown): x is number[][] {
 
 // Every registered face on campus. One face must belong to one person, whatever course they are on.
 export async function allFaces(exceptId?: string): Promise<GalleryEntry[]> {
-  const { data } = await createAdminClient().from('face_templates').select('student_id, descriptors, profiles(full_name, student_code)')
-  type Row = { student_id: string; descriptors: number[][]; profiles: { full_name: string; student_code: string | null } | null }
+  const { data } = await createAdminClient().from('face_templates').select('student_id, descriptors, profiles(full_name, student_code, role)')
+  type Row = { student_id: string; descriptors: number[][]; profiles: { full_name: string; student_code: string | null; role: string } | null }
   return ((data ?? []) as unknown as Row[])
-    .filter((r) => r.student_id !== exceptId)
+    .filter((r) => r.student_id !== exceptId && r.profiles?.role === 'student') // teachers and admins are not attendees
     .map((r) => ({ id: r.student_id, name: `${r.profiles?.full_name ?? 'another student'}${r.profiles?.student_code ? ` (${r.profiles.student_code})` : ''}`, descriptors: r.descriptors }))
 }
 
